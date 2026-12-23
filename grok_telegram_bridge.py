@@ -383,12 +383,24 @@ GETUPDATES_LONG_POLL_SEC = 30
 GETUPDATES_SOCKET_SLACK_SEC = 15
 
 
+# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
+# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
+# two methods accept the option; captions of photos and files have no link preview.
+LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
+
+
+def without_link_preview(method, params):
+    if method not in LINK_PREVIEW_METHODS:
+        return params
+    return {**params, "link_preview_options": '{"is_disabled": true}'}
+
+
 def tg(method, timeout=60, long_poll_timeout=None, **params):
     socket_timeout = timeout
     if long_poll_timeout is not None:
         params["timeout"] = long_poll_timeout
         socket_timeout = max(float(timeout), float(long_poll_timeout) + GETUPDATES_SOCKET_SLACK_SEC)
-    data = urllib.parse.urlencode(params).encode()
+    data = urllib.parse.urlencode(without_link_preview(method, params)).encode()
     url = f"{API}/{method}"
     for attempt in range(3):
         try:
@@ -3820,7 +3832,7 @@ def _question_card_pending(key, item, picker, session_id, now):
 
 def _tg_once(method, timeout=5, **params):
     """One attempt, no retry. The pin store counts attempts across ticks and restarts."""
-    data = urllib.parse.urlencode(params).encode()
+    data = urllib.parse.urlencode(without_link_preview(method, params)).encode()
     try:
         with urllib.request.urlopen(urllib.request.Request(f"{API}/{method}", data=data), timeout=timeout) as r:
             return json.load(r)
