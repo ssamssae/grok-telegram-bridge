@@ -10,6 +10,12 @@ computer. Grok's finished answer comes back to your phone.
 This bridge is Grok-specific. It is a sibling of the Claude Telegram Bridge and
 the Codex Telegram Bridge, but it keeps its own sessions and credentials.
 
+## New in 0.6.11
+
+Link previews are now off in every message the bridge sends. Telegram no longer
+opens a link in an answer on its own. Links still work.
+[Release notes](RELEASE_NOTES-0.6.11.md).
+
 ## New in 0.6.10
 
 The bridge now long-polls Telegram: `getUpdates` asks Telegram to hold the
