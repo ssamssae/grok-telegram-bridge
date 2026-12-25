@@ -31,6 +31,7 @@
 #   grok-tui-session-start.sh --print-cmd  # 조립될 grok argv 만 출력 (tmux 미접촉)
 #   grok-tui-session-start.sh --print-cmd0 # 같은 argv 를 ★NUL 구분으로 (인자 경계 보존)
 #   grok-tui-session-start.sh --print-session-dir # 이 기동이 쓸 세션 디렉토리 (경로 축 진단용, T-260824-031)
+#   grok-tui-session-start.sh --print-agent-session-dir # 그록 4.7 새 판 대화 폴더 (같은 진단용, T-261219-045)
 #   grok-tui-session-start.sh --print-name # 해석된 GRB_NAME 만 출력 (상태파일 축 진단용)
 #   grok-tui-session-start.sh --force      # 기존 세션을 죽이고 새로 기동
 #
@@ -118,9 +119,10 @@ case "${1:-}" in
   --print-cmd0) MODE="print0" ;;
   --print-name) MODE="name" ;;
   --print-session-dir) MODE="sessiondir" ;;
+  --print-agent-session-dir) MODE="agentsessiondir" ;;
   --force)      MODE="force" ;;
   "")           MODE="run" ;;
-  *) echo "usage: $(basename "$0") [--print-cmd|--print-name|--print-session-dir|--force]" >&2; exit 2 ;;
+  *) echo "usage: $(basename "$0") [--print-cmd|--print-name|--print-session-dir|--print-agent-session-dir|--force]" >&2; exit 2 ;;
 esac
 
 if [ "$MODE" = "name" ]; then
@@ -178,10 +180,33 @@ grok_session_dir_for() {
     "$sid"
 }
 
+# T-261219-045 — 그록 4.7(grok 2.0.21 이상) 새 판은 대화를 옛 sessions 폴더가 아니라
+#   <그록홈>/agent-host/projects/<프로젝트>/agent-transcripts/<uuid>/<uuid>.jsonl 에만 쓴다.
+#   프로젝트 = realpath cwd 의 앞 / 를 빼고(윈도 드라이브 글자도 뺀다) 나머지 / 를 - 로 바꾼 것.
+#   옛 폴더만 보면 이어 할 대화가 있는데도 「디스크에 없다」로 보고 새 uuid 로 열어
+#   대화가 끊긴다(12/19 10:37 작업 노드 b55661cf, 10:44 작업 노드 69994716 실측).
+#   규칙은 브릿지 _agent_transcript_path 와 글자 그대로 같아야 한다 —
+#   test_grb_tui_lane GrbTuiLauncherAgentSessionTest 가 두 값을 맞대 본다.
+grok_agent_session_dir_for() {
+  local sid="${1:-}" project
+  project="$(python3 -c '
+import sys
+p = sys.argv[1].replace("\\", "/").lstrip("/")
+if len(p) >= 2 and p[1] == ":":
+    p = p[2:].lstrip("/")
+print(p.replace("/", "-"))
+' "$CHAT_CWD" 2>/dev/null)"
+  [ -n "$project" ] || return 1
+  printf '%s/agent-host/projects/%s/agent-transcripts/%s' "$(grok_home_effective)" "$project" "$sid"
+}
+
+# 되살릴 대화가 옛 폴더나 새 판 폴더 어느 한쪽에라도 있으면 있다고 본다.
 _session_dir_exists() {
-  local sid="${1:-}"
+  local sid="${1:-}" agent_dir
   [ -n "$sid" ] || return 1
-  [ -d "$(grok_session_dir_for "$sid")" ]
+  [ -d "$(grok_session_dir_for "$sid")" ] && return 0
+  agent_dir="$(grok_agent_session_dir_for "$sid")" || return 1
+  [ -d "$agent_dir" ]
 }
 
 RESUME_EXISTING=0
@@ -248,6 +273,11 @@ fi
 #   test_grok_session_path_realpath.sh 가 이 출력과 브릿지 계산값을 맞대 본다.
 if [ "$MODE" = "sessiondir" ]; then
   grok_session_dir_for "$SESSION_ID"
+  printf '\n'
+  exit 0
+fi
+if [ "$MODE" = "agentsessiondir" ]; then
+  grok_agent_session_dir_for "$SESSION_ID" || exit 2
   printf '\n'
   exit 0
 fi
@@ -383,5 +413,11 @@ echo "[grok-tui] 그록홈=$(grok_home_effective)$([ -n "$(grok_home_override)" 
 # ★템플릿이 아니라 ★실제 경로를 찍는다 (T-260824-031). 종전엔 `<urlquote(cwd)>` 리터럴을
 #   그대로 출력해, 정작 「쓰는 쪽과 읽는 쪽이 다른 폴더를 본다」는 이 사고를 디버깅할 때
 #   아무 값도 못 했다. 오늘만 3회 재발한 클래스라(T-260819-028 · -028 · -029) 관측점을 준다.
-echo "[grok-tui] 세션로그=$(grok_session_dir_for "$SESSION_ID")/chat_history.jsonl"
+# T-261219-045 — 브릿지와 같은 규칙으로 찍는다: 옛 chat_history 에 글이 있으면 그것,
+#   아니면 그록 4.7 새 판 대화 파일(새 대화는 여기만 자란다).
+if [ -s "$(grok_session_dir_for "$SESSION_ID")/chat_history.jsonl" ]; then
+  echo "[grok-tui] 세션로그=$(grok_session_dir_for "$SESSION_ID")/chat_history.jsonl"
+else
+  echo "[grok-tui] 세션로그=$(grok_agent_session_dir_for "$SESSION_ID")/$SESSION_ID.jsonl (그록 4.7 새 판)"
+fi
 echo "[grok-tui] 붙기: $TMUX_BIN -L $TMUX_SOCKET attach -t $TMUX_SESSION"

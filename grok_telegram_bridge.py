@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,6 +38,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 import bridge_flow_progress as _flow_progress  # noqa: E402
 import terminal_turn_mirror as _turn_mirror  # noqa: E402
+import grok_session_store as _session_store  # noqa: E402
 
 
 def env(k, default=None):
@@ -317,6 +319,13 @@ class GrokTurnCancelled(GrokExecError):
         super().__init__(f"그록 턴 취소 ({self.trigger or 'unknown'})")
 
 
+class GrokCardBlocked(GrokExecError):
+    """질문·허가 카드가 떠 있어서 글을 넣지 않았다. 카드가 닫힌 뒤 다시 넣는다 (T-261225-034)."""
+
+    def __init__(self):
+        super().__init__("그록 카드가 떠 있어 글을 넣지 않았다")
+
+
 def _read(path):
     try:
         with open(path) as f:
@@ -383,9 +392,9 @@ GETUPDATES_LONG_POLL_SEC = 30
 GETUPDATES_SOCKET_SLACK_SEC = 15
 
 
-# Telegram fetches the first link of a message to build a preview, even if nobody taps it. A hidden
-# instruction could make the AI put a secret into such a link, so link previews stay off. Only these
-# two methods accept the option; captions of photos and files have no link preview.
+# T-261224-015: 글 속 주소를 텔레그램 서버가 미리보기로 열지 않게 한다. 숨은 글에 속은 AI 가 비밀을 넣은
+#   주소를 답에 적으면, 아무도 누르지 않아도 그 비밀이 새어 나간다. 이 칸은 아래 두 메서드만 받는다
+#   (사진·파일 설명에는 미리보기가 없다). 보관함·버스·원장의 값은 그대로 두고 나가기 직전에만 붙인다.
 LINK_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
 
 
@@ -763,6 +772,18 @@ CHAT_LANE = (env("GRB_CHAT_LANE", "headless") or "headless").strip().lower()
 #   남아 있으면 브릿지가 영영 빈 파일을 읽는다(T-260819-028 과 동형의 갈림).
 #   GRB_GROK_HOME 미지정이면 effective = $HOME/.grok 이라 종전 기본값과 ★글자 그대로 같다.
 GROK_SESSIONS_DIR = env("GRB_GROK_SESSIONS_DIR", os.path.join(GROK_HOME_EFFECTIVE, "sessions"))
+# Grok 4.7 새 대화 기록 뿌리 = 그록 홈의 agent-host/projects (sessions 의 형제, T-261219-044).
+# sessions 위치에서 끌어내므로 GRB_GROK_SESSIONS_DIR 을 임시 폴더로 돌린 시험도 진짜 홈에 안 쓴다.
+GROK_AGENT_PROJECTS_DIR = env(
+    "GRB_GROK_AGENT_PROJECTS_DIR",
+    os.path.join(os.path.dirname(os.path.expanduser(GROK_SESSIONS_DIR).rstrip("/")), "agent-host", "projects"),
+)
+# 새 그록(Grok Build 2.0)은 대화를 agent-host/sessions/<대화>/session.sqlite 에 담는다 (T-261225-088).
+# 훅이 없어도 쓴다. agent-transcripts 는 훅이 있는 사람에게만 생긴다.
+GROK_AGENT_SESSIONS_DIR = env(
+    "GRB_GROK_AGENT_SESSIONS_DIR",
+    os.path.join(os.path.dirname(os.path.expanduser(GROK_AGENT_PROJECTS_DIR).rstrip("/")), "sessions"),
+)
 TUI_SESSION_ID_FILE = os.path.join(STATE_DIR, f"grok-tui-{NAME}.session-id")
 TMUX_BIN = env("GRB_TMUX_BIN", "tmux")
 TMUX_SOCKET = env("GRB_TMUX_SOCKET", "default")
@@ -905,6 +926,9 @@ except (TypeError, ValueError):
 if TUI_SUBMIT_CONFIRM_WAIT < 0:
     TUI_SUBMIT_CONFIRM_WAIT = 1.5
 TUI_SUBMIT_RETRY = int_env("GRB_TUI_SUBMIT_RETRY", 1, minimum=0)
+# 0 이면 붙이기 앞과 첫 제출키 앞에서 화면을 보지 않는다(다시 치는 제출키의 조건은 그대로다).
+# 그록이 화면 모양을 바꿔 확인이 늘 실패할 때 쓰는 비상 스위치다 (T-261225-034).
+SUBMIT_SCREEN_GUARD = bool_env("GRB_SUBMIT_SCREEN_GUARD", True)
 TUI_FALLBACK_HEADLESS = bool_env("GRB_TUI_FALLBACK_HEADLESS", False)
 # ── 로컬 미러: 터미널에 직접 친 턴도 폰에 올린다 (T-260824-036) ─────────────────
 # 종전 TUI 레인이 폰으로 되돌리는 답은 「폰에서 들어온 질문의 답」뿐이었다. 일기장을
@@ -1015,9 +1039,31 @@ def _history_stat(session_uuid):
     """
     if not session_uuid:
         return ("missing", 0.0)
-    root = _tui_sessions_root()
-    session_dir = os.path.join(root, session_uuid)
-    path = os.path.join(session_dir, "chat_history.jsonl")
+    # 옛 sessions/<cwd>/<uuid>/chat_history.jsonl 과 Grok 4.7 새 전사를 둘 다 잰다(T-261219-044).
+    #   한쪽만 재면 「옛 폴더만 있고 아직 안 씀」·「못 읽음」이 새 전사 쪽 「없음」에 묻혀 핀을 뺏는다.
+    sid = session_uuid.strip()
+    kinds = [
+        _history_stat_one(os.path.join(_tui_sessions_root(), sid, "chat_history.jsonl")),
+        _history_stat_one(_agent_transcript_path(sid)),
+    ]
+    # 새 그록의 session.sqlite 는 있을 때만 잰다. 없는 것을 「아직 안 씀」으로 세면 옛 판의 판정이 달라진다.
+    store = _session_store_path(sid)
+    if _is_session_store(store) and os.path.isfile(store):
+        kind, mtime = _history_stat_one(store)
+        # 그록은 새 글을 먼저 -wal 에 쓴다. 본 파일의 시각만 보면 살아 있는 대화가 죽어 보인다.
+        wal = _history_stat_one(store + "-wal")
+        kinds.append((kind, max(mtime, wal[1]) if kind == "ok" else mtime))
+    for want in ("ok", "unreadable", "empty"):
+        hits = [k for k in kinds if k[0] == want]
+        if hits:
+            return max(hits, key=lambda k: k[1])
+    return ("missing", 0.0)
+
+
+def _history_stat_one(path):
+    if not path:
+        return ("missing", 0.0)
+    session_dir = os.path.dirname(path)
     try:
         st = os.stat(path)
     except FileNotFoundError:
@@ -1240,19 +1286,127 @@ def tui_follow_session_rotation():
     return rot["live"]
 
 
-def tui_history_path():
-    """~/.grok/sessions/<urlquote(cwd)>/<uuid>/chat_history.jsonl (실측 구조).
+def _agent_transcript_path(session_uuid):
+    """Grok 4.7 대화 파일. 옛 chat_history.jsonl 이 없는 세션은 여기만 자란다.
 
-    인코딩은 `urllib.parse.quote(path, safe='')` 와 정확히 일치한다 — 실물 디렉토리명
-    실물 디렉토리명 2건으로 대조 확인했다.
+    프로젝트 폴더 이름은 cwd 의 앞 슬래시를 빼고 나머지 슬래시를 하이픈으로 바꾼 것이다.
+    예: /home/<사용자> → home-<사용자>.
     """
-    cwd = ensure_chat_cwd()
+    sid = (session_uuid or "").strip()
+    if not sid:
+        return ""
+    try:
+        cwd = ensure_chat_cwd().replace("\\", "/")
+    except Exception:  # noqa: BLE001
+        return ""
+    project = cwd.lstrip("/")
+    if len(project) >= 2 and project[1] == ":":
+        project = project[2:].lstrip("/")
+    project = project.replace("/", "-")
+    if not project:
+        return ""
     return os.path.join(
-        os.path.expanduser(GROK_SESSIONS_DIR),
-        urllib.parse.quote(cwd, safe=""),
-        tui_session_id(),
-        "chat_history.jsonl",
+        os.path.expanduser(GROK_AGENT_PROJECTS_DIR), project, "agent-transcripts", sid, sid + ".jsonl",
     )
+
+
+def _session_store_path(session_uuid):
+    """새 그록(2.0)이 이 대화를 담는 session.sqlite. 훅이 없어도 생긴다 (T-261225-088)."""
+    sid = (session_uuid or "").strip()
+    if not sid or "/" in sid or "\\" in sid or sid in (".", ".."):
+        return ""
+    return os.path.join(os.path.expanduser(GROK_AGENT_SESSIONS_DIR), sid, _session_store.FILE_NAME)
+
+
+def _is_session_store(path):
+    return bool(path) and os.path.basename(path) == _session_store.FILE_NAME
+
+
+_STORE_LOCK = threading.Lock()
+_STORE_READERS = {}  # 경로 → [읽는 이, 마지막으로 읽은 줄들, 마지막 읽기가 됐는가]
+_STORE_READERS_MAX = 8
+
+
+def _read_store_rows(path):
+    """session.sqlite 의 말을 일기장 줄 꼴로 준다. 못 읽은 때는 마지막으로 읽은 것을 그대로 준다.
+
+    잠겼다고 빈 목록을 주면 부르는 쪽이 「대화가 줄었다」로 읽고 기준선과 커서를 0 으로 되돌린다.
+    그러면 지난 답이 다시 나간다. 다음 폴이 다시 읽는다.
+    """
+    with _STORE_LOCK:
+        entry = _STORE_READERS.get(path)
+        if entry is None:
+            while len(_STORE_READERS) >= _STORE_READERS_MAX:
+                _STORE_READERS.pop(next(iter(_STORE_READERS)))
+            entry = _STORE_READERS[path] = [_session_store.SessionStore(path), [], False]
+        records = entry[0].read()
+        entry[2] = records is not None
+        if records is not None:
+            entry[1] = [_normalize_history_row(record) for record in records]
+        return list(entry[1])
+
+
+def _history_read_ok(path):
+    """방금 읽은 줄이 지금 파일의 것인가. jsonl 은 늘 그렇다. session.sqlite 는 잠기면 옛 것을 준다."""
+    if not _is_session_store(path):
+        return True
+    with _STORE_LOCK:
+        entry = _STORE_READERS.get(path)
+        return bool(entry and entry[2])
+
+
+def _file_size(path):
+    if not path:
+        return 0
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _resolved_history_path(session_uuid):
+    """답이 실제로 쌓이는 파일을 고른다.
+
+    옛 파일에 글이 있으면 옛 파일(옛 판에서 만든 세션을 resume 한 제어 노드·macOS 노드, 12/19 실측).
+    옛 파일이 없거나 비면 새 전사 — 새 전사가 아직 안 생긴 새 대화의 첫 질문도 여기다.
+    대기 루프는 경로를 붙여넣기 때 한 번만 정하므로, 이때 옛 경로를 고르면 그 턴은
+    끝까지 없는 파일을 보다 180초 무진전으로 잘린다(T-261219-044).
+    """
+    sid = (session_uuid or "").strip()
+    legacy = ""
+    if sid:
+        legacy = os.path.join(_tui_sessions_root(), sid, "chat_history.jsonl")
+    if _file_size(legacy) > 0:
+        return legacy
+    # 새 그록(2.0)은 session.sqlite 가 정본이다. 훅이 없으면 agent-transcripts 가 아예 안 생겨서
+    # 답을 한 번도 못 받았다 (T-261225-088). 둘 다 있어도 한 파일만 읽으므로 같은 답이 두 번 가지 않는다.
+    store = _session_store_path(sid)
+    if store and os.path.isfile(store):
+        return store
+    agent = _agent_transcript_path(sid)
+    if agent:
+        return agent
+    return legacy
+
+
+def _history_session_id(path):
+    """일기장 경로의 세션 uuid. 옛 <uuid>/chat_history.jsonl 과 새 <uuid>/<uuid>.jsonl 둘 다."""
+    if not path:
+        return ""
+    folder = os.path.basename(os.path.dirname(path))
+    name = os.path.basename(path)
+    if name == "chat_history.jsonl" or name == folder + ".jsonl" or name == _session_store.FILE_NAME:
+        return folder
+    return ""
+
+
+def tui_history_path():
+    """세션 일기장. 옛 구조는 sessions/<cwd>/<uuid>/chat_history.jsonl 이다.
+
+    Grok 4.7 부터 그 파일이 없고 agent-transcripts/<uuid>.jsonl 만 자란다.
+    없는 파일을 보면 화면에는 답이 있는데 180초 무진전으로 잘린다.
+    """
+    return _resolved_history_path(tui_session_id())
 
 
 def _tmux(*args, input_text=None):
@@ -1394,6 +1548,7 @@ def handle_tui_reset(source="telegram", task_id=None):
     with _MODEL_PICKER_LOCK:
         _MODEL_PICKER.clear()
     _TUI_RESET.set()
+    _TUI_LEFTOVER.clear()
     _close_local_progress()
     dropped = drain_pending_jobs()
     forget_suggested_replies()
@@ -1527,8 +1682,53 @@ def tui_local_clear_ticker():
             print(f"{TUI_LOG_KEY} local /clear 감시 실패: {exc}", file=sys.stderr)
 
 
+def _normalize_history_row(row):
+    """Grok 4.7 전사를 옛 일기장 꼴로 맞춘다.
+
+    새 줄은 role + message.content[] 다. 브릿지는 type + content 문자열 + tool_calls 를 본다.
+    """
+    if not isinstance(row, dict):
+        return row
+    if row.get("type") in ("user", "assistant", "tool_result"):
+        return row
+    role = row.get("role")
+    message = row.get("message") if isinstance(row.get("message"), dict) else None
+    if role not in ("user", "assistant") or not message:
+        return row
+    content = message.get("content")
+    texts = []
+    tool_calls = []
+    parts = content if isinstance(content, list) else [content]
+    for part in parts:
+        if isinstance(part, str):
+            texts.append(part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        elif kind in ("tool_use", "tool_call"):
+            arguments = part.get("input")
+            if arguments is None:
+                arguments = part.get("arguments")
+            tool_calls.append({
+                "id": str(part.get("id") or part.get("tool_use_id") or ""),
+                "name": str(part.get("name") or ""),
+                "arguments": arguments if isinstance(arguments, (dict, str)) else {},
+            })
+    out = dict(row)
+    out["type"] = role
+    out["content"] = "\n".join(text for text in texts if text).strip()
+    if tool_calls:
+        out["tool_calls"] = tool_calls
+    return out
+
+
 def _read_history_rows(path):
-    """chat_history.jsonl 을 관대하게 읽는다. 쓰는 중 잘린 마지막 줄은 버린다."""
+    """일기장을 관대하게 읽는다. 쓰는 중 잘린 마지막 줄은 버린다."""
+    if _is_session_store(path):
+        return _read_store_rows(path)
     rows = []
     try:
         with open(path, encoding="utf-8") as fh:
@@ -1537,7 +1737,7 @@ def _read_history_rows(path):
                 if not line:
                     continue
                 try:
-                    rows.append(json.loads(line))
+                    rows.append(_normalize_history_row(json.loads(line)))
                 except json.JSONDecodeError:
                     continue
     except OSError:
@@ -1725,6 +1925,119 @@ class _GrokTurnWatch:
         watch.offset = start + consumed
         watch.usable = True
         return watch
+
+
+# ── 새 그록(2.0)의 턴 경계 = 화면 (T-261225-088) ─────────────────────────────
+# 새 그록은 events.jsonl 을 쓰지 않는다. session.sqlite 와 agent-transcripts 에도 턴의 끝이 없다.
+# 그래서 거절·취소로 말 없이 끝난 턴을 180초 무진전까지 기다렸고, 중지 단추도 못 붙였다.
+# 화면에서 읽는 것은 「도는 중인가」뿐이다. 답은 읽지 않는다.
+#   도는 표시 = 상태줄 끝의 [stop], 바닥의 Ctrl+c:cancel, 「N command still running」.
+#   쉬는 화면 바닥의 Esc:cancel 은 넣지 않는다. 답 글에도 나올 수 있는 말이라 줄에서의 자리까지 맞춘다.
+_SCREEN_WORKING = re.compile(
+    r"\[stop\]\W*$"
+    r"|\bctrl\+c:cancel\b"
+    r"|^\W*\d+ (?:background )?(?:command|task|agent|subagent|workflow)s? still running\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+# 하위 작업을 멈출지 묻는 창과 멈추는 중인 화면. 쉬는 것이 아니다.
+_SCREEN_BLOCKED = re.compile(r"\bstop them\?|^\W*cancelling\b", re.IGNORECASE | re.MULTILINE)
+_SCREEN_BOX_ROW = re.compile(r"\s*[│╭╰]")
+_SCREEN_LIVE_LINES = 16  # 위쪽은 지난 대화다
+# 쉬는 화면이 두 번 이어 보이고 이만큼 이어지면 턴이 끝난 것이다. 프레임이 바뀌는 순간의 한 장은 거른다.
+TUI_SCREEN_SETTLE = float_env("GRB_TUI_SCREEN_SETTLE", 2.0)
+SCREEN_REST = "screen_rest"
+
+
+def _turn_screen_state():
+    """working | resting | unknown — 화면만 본다. 키는 안 보낸다.
+
+    working = 턴이 돌거나, 질문·허가 카드가 답을 기다리거나, 멈추는 중이다.
+    resting = 입력칸이 보이고 그런 표시가 하나도 없다. 입력칸이 안 보이면 모른다.
+    """
+    proc = _tmux("capture-pane", "-e", "-p", "-J", "-t", TMUX_PANE)
+    if getattr(proc, "returncode", 1):
+        return "unknown"
+    captured = proc.stdout or ""
+    raw_lines = captured.splitlines()
+    shown = [line for line in (_strip_ansi(raw).replace("\u00a0", " ").rstrip() for raw in raw_lines)
+             if line.strip()]
+    if not shown:
+        return "unknown"
+    if ask_card_on_screen(captured):
+        return "working"
+    outside = [line for line in shown if not _SCREEN_BOX_ROW.match(line)]  # 입력칸에 친 글은 표시가 아니다
+    live = "\n".join(outside[-_SCREEN_LIVE_LINES:])
+    if _SCREEN_WORKING.search(live) or _SCREEN_BLOCKED.search(live):
+        return "working"
+    if any(_composer_parts(raw) is not None for raw in raw_lines):
+        return "resting"
+    return "unknown"
+
+
+class _GrokScreenTurnWatch:
+    """events.jsonl 이 없는 새 그록의 턴 하나를 화면으로 묶는다. _GrokTurnWatch 와 같은 모양이다.
+
+    도는 표시를 한 번 본 뒤에야 끝을 판정한다. 그 뒤 쉬는 화면이 두 번 이어 보이고 TUI_SCREEN_SETTLE 동안
+    이어지면 끝이다. 도는 표시를 못 봤으면 끝도 모른다 — 그때는 종전 무진전 판정이 받는다.
+    끝으로 본 뒤에 도는 표시가 다시 보이면 끝을 거둔다. 답이 다 나오기 전에 놓지 않으려는 것이다.
+    """
+
+    def __init__(self, session_id, open_turn=False):
+        self.path = ""
+        self.session_id = str(session_id or "")
+        self.turn = None
+        self.ended = None
+        self.lock = threading.Lock()
+        self._rest_since = None
+        self._rests = 0
+        # 글을 넣기 전에 이미 도는 턴은 남의 것이다(창에서 시작한 턴). 그것을 이 잡의 턴으로 묶으면
+        # 중지 단추가 남의 턴을 끊는다. open_turn 은 지금 도는 턴이 묶을 턴일 때만 준다.
+        self.usable = open_turn or _turn_screen_state() != "working"
+
+    def poll(self):
+        with self.lock:
+            if not self.usable:
+                return self
+            state = _turn_screen_state()
+            now = time.time()
+            if state == "working":
+                if self.turn is None:
+                    self.turn = {"offset": "screen:" + uuid.uuid4().hex[:12], "number": None}
+                self.ended = None
+                self._rest_since, self._rests = None, 0
+            elif state == "resting" and self.turn is not None:
+                self._rests += 1
+                if self._rest_since is None:
+                    self._rest_since = now
+                if self.ended is None and self._rests >= 2 and now - self._rest_since >= TUI_SCREEN_SETTLE:
+                    self.ended = {"outcome": SCREEN_REST, "trigger": "", "at": now}
+            elif self.ended is None:
+                # 화면을 못 읽었다. 세던 것을 버린다 — 모르는 동안은 쉰 것으로 세지 않는다.
+                self._rest_since, self._rests = None, 0
+            return self
+
+
+def _turn_watch_for(history_path, session_id, open_turn=False):
+    """이 대화의 턴 감시. 옛 그록은 events.jsonl, session.sqlite 를 쓰는 새 그록은 화면이다."""
+    if _is_session_store(history_path):
+        return _GrokScreenTurnWatch(session_id, open_turn=open_turn)
+    return _GrokTurnWatch(_tui_events_path(history_path), session_id)
+
+
+def _tui_prefer_session_store(path, baseline):
+    """붙여넣을 때 없던 session.sqlite 가 생겼으면 그쪽을 본다. 반환 = (경로, 기준선, 옮겼는가).
+
+    새 대화의 첫 글은 그 파일이 생기기 전에 들어갈 수 있다. 그때 고른 agent-transcripts 는 훅이 없으면
+    끝까지 안 생긴다. 옮기는 것은 보던 파일이 아직 비어 있을 때뿐이다. 그래서 같은 답을 두 파일에서
+    두 번 읽지 않는다.
+    """
+    if not path or _is_session_store(path) or _file_size(path) > 0:
+        return path, baseline, False
+    store = _session_store_path(_history_session_id(path))
+    if not store or not os.path.isfile(store):
+        return path, baseline, False
+    print(f"{TUI_LOG_KEY} session.sqlite 가 생겼다 — 그 파일에서 답을 읽는다", file=sys.stderr)
+    return store, 0, True
 
 
 def _grok_public_assistant(row, session_id=""):
@@ -2136,15 +2449,24 @@ def _tui_send_submit_key():
     return proc
 
 
-def _tui_confirm_submit(prompt, baseline):
-    """paste 직후 턴이 시작됐는지 보고, 안 됐으면 제출키를 재발사한다 (T-260830-045)."""
+def _tui_confirm_submit(prompt, baseline, seen=""):
+    """paste 직후 턴이 시작됐는지 보고, 안 됐으면 제출키를 재발사한다 (T-260830-045).
+
+    seen = 첫 제출키를 칠 때 입력칸에 보이던 글. 카드가 떴거나 글이 입력칸을 떠났으면 이미 제출된
+    것으로 보고 다시 치지 않는다. 그 Enter 는 카드의 답이 된다 (T-261225-034).
+    """
     if not TUI_SUBMIT_CONFIRM:
         return
     path = tui_history_path()
     if _tui_wait_submit_took(path, baseline, prompt, TUI_SUBMIT_CONFIRM_WAIT):
         return
     retries = max(0, int(TUI_SUBMIT_RETRY or 0))
-    for attempt in range(1, retries + 1):
+    for attempt in range(1, retries + 2):
+        if not _tui_text_still_waiting(prompt, seen):  # submit retry
+            print(f"{TUI_LOG_KEY} 글이 입력칸에 없다 — 제출키를 다시 치지 않는다", file=sys.stderr)
+            return
+        if attempt > retries:
+            break
         print(f"{TUI_LOG_KEY} 제출키 재발사 ({attempt}/{retries})", file=sys.stderr)
         _tui_send_submit_key()
         time.sleep(TUI_SUBMIT_DELAY)
@@ -2366,15 +2688,47 @@ def _tui_json_save(path, data):
             pass
 
 
+def _history_kind(path):
+    return "store" if _is_session_store(path) else "jsonl"
+
+
 def _tui_cursor_load():
-    return _tui_json_load(TUI_CURSOR_FILE)
+    """보낸 최종답의 수. 그 수를 센 파일이 지금 읽는 파일과 다르면 없는 커서로 준다 (T-261225-088).
+
+    같은 대화라도 agent-transcripts 와 session.sqlite 는 줄 수가 다르다. 옛 수를 그대로 쓰면 지난 답이
+    다시 나간다. 없는 커서를 받은 쪽은 지금 수로 다시 잡고 아무것도 보내지 않는다.
+    하나만 예외다: 커서를 적을 때 session.sqlite 가 아직 없었고 보낸 답도 0 이면 그 파일의 글은 모두
+    그 뒤에 생긴 것이다. 새 대화의 첫 턴이 그렇다. 그때는 커서를 그대로 쓴다.
+    """
+    cur = _tui_json_load(TUI_CURSOR_FILE)
+    sid = cur.get("session_id")
+    if not sid or cur.get("history", "jsonl") == _history_kind(_resolved_history_path(sid)):
+        return cur
+    if cur.get("store_file") is False and not cur.get("finals_sent"):
+        return cur
+    return {}
 
 
 def _tui_cursor_save(session_id, finals_sent):
+    store = _session_store_path(session_id)
     _tui_json_save(
         TUI_CURSOR_FILE,
-        {"session_id": session_id, "finals_sent": int(finals_sent), "ts": time.time()},
+        {"session_id": session_id, "finals_sent": int(finals_sent), "ts": time.time(),
+         "history": _history_kind(_resolved_history_path(session_id)),
+         "store_file": bool(store) and os.path.isfile(store)},
     )
+
+
+def _tui_rebase_if_history_switched(sid, rows):
+    """읽는 파일이 바뀐 대화에서, 줄 번호로 적어 둔 진행 기준을 지금 파일의 끝으로 다시 잡는다."""
+    raw = _tui_json_load(TUI_CURSOR_FILE)
+    if raw.get("session_id") != sid or _tui_cursor_load():
+        return False
+    print(f"{TUI_LOG_KEY} 읽는 대화 파일이 바뀌었다 — 지금 {len(rows)}줄을 기준으로 다시 잡는다", file=sys.stderr)
+    state = _TUI_LOCAL_PUBLIC_PROGRESS
+    state.update(session=sid, baseline=len(rows), observed=len(rows), senders={})
+    _save_local_public_progress(state)
+    return True
 
 
 # ── 히스토리 압축 대응 (T-260825-005) ─────────────────────────────────────────
@@ -2428,6 +2782,7 @@ def _tui_inflight_load():
 def _tui_inflight_write(payload):
     rec = dict(payload or {})
     rec["ts"] = time.time()
+    rec["history"] = _history_kind(_resolved_history_path(rec.get("session_id")))
     _tui_json_save(TUI_INFLIGHT_FILE, rec)
 
 
@@ -2454,6 +2809,7 @@ def harvest_orphaned_tui_finals(source="telegram", task_id=None):
     if not sid:
         return 0
     rows = _read_history_rows(tui_history_path())
+    _tui_rebase_if_history_switched(sid, rows)
     _prepare_local_public_progress(sid, rows)
     finals = _tui_final_answer_rows(rows)
     cur = _tui_cursor_load()
@@ -2470,6 +2826,11 @@ def harvest_orphaned_tui_finals(source="telegram", task_id=None):
                 baseline = int(job.get("baseline") or 0)
             except (TypeError, ValueError):
                 baseline = 0
+            if job.get("history", "jsonl") != _history_kind(tui_history_path()):
+                # 기준선은 그때 읽던 파일의 줄 번호다. 파일이 바뀌었으면 넣은 글의 자리로 다시 잡는다.
+                wanted = str(job.get("request_text") or "").strip()
+                at = [idx for idx, row in enumerate(rows) if wanted and _tui_user_query_text(row) == wanted]
+                baseline = at[-1] if at else len(rows)
             already = len(_tui_final_answer_rows(rows[: max(baseline, 0)]))
             source = job.get("source") or source
         else:
@@ -2683,10 +3044,151 @@ def _tui_clear_composer():
     C-c 만으로는 모자란다. macOS pasteboard 에 스크린샷이 남아 있으면 paste 가
     칩을 다시 붙인다 — `_isolate_os_clipboard_images` (T-260824-006) 가 그 축이다.
     """
+    _tui_stop_if_card()
     _tmux("send-keys", "-t", TMUX_PANE, "Space")
     time.sleep(TUI_SUBMIT_DELAY)
+    _tui_stop_if_card()  # 그 사이 카드가 떴으면 C-c 가 카드를 취소한다
     _tmux("send-keys", "-t", TMUX_PANE, "C-c")
     time.sleep(TUI_SUBMIT_DELAY)
+
+
+# ── 카드와 입력칸을 보고 키를 넣는다 (T-261225-034) ──────────────────────────────
+# 질문·허가 카드는 입력칸을 밀어내고 그 자리에 뜬다. 그때 넣은 키는 카드에 닿는다: Enter 는 골라져 있던
+# 보기(허가 카드는 「허락」)로 답하고, C-c 는 카드를 취소하고, 붙인 글은 직접 쓴 답이 된다.
+#   1. 붙이기 앞에 카드가 떠 있으면 키를 하나도 넣지 않는다.
+#   2. 첫 제출키는 붙인 글이 입력칸에 보일 때만 친다.
+#   3. 제출키는 카드가 없고 글이 입력칸에 남아 있을 때만 다시 친다.
+# 화면을 본 뒤 키가 닿기까지의 짧은 틈에 뜬 카드는 막지 못한다.
+_BLANKS = re.compile(r"[\s\u200b-\u200d\u2060\ufe0e\ufe0f\ufeff]+")
+_PASTE_CHIP = re.compile(r"Pasted:\d+lines?")  # 여러 줄 글은 이 한 조각으로 접힌다
+_COMPOSER_PLACEHOLDER = "Buildanything"
+_COMPOSER_MATCH_MIN = 8
+_COMPOSER_WAIT_TRIES = 30  # 0.1초마다
+# 붙인 뒤에 막혀 입력칸에 남은 우리 글. {"text", "path", "baseline"}
+_TUI_LEFTOVER = {}
+
+
+def _tui_card_takes_keys():
+    """지금 넣는 키가 카드에 닿는가. 온전한 입력칸이 보이면 카드가 아니라 대화에 남은 카드 문구다.
+
+    그 문구까지 카드로 보면 쉬는 창에서 글이 끝없이 기다린다. 2.0.25 실물 카드 화면에는 입력칸이 없다.
+    """
+    return _ask_card_blocks_text() and composer_text(_tui_submit_screen()) is None
+
+
+def _tui_stop_if_card():
+    if SUBMIT_SCREEN_GUARD and _tui_card_takes_keys():  # submit guard
+        raise GrokCardBlocked()
+
+
+def composer_text(captured):
+    """입력칸에 보이는 글에서 빈칸을 뺀 것. 입력칸이 안 보이면(카드가 떠 있으면) None."""
+    lines = [_strip_ansi(raw).replace("\u00a0", " ").strip() for raw in (captured or "").splitlines()]
+    bottom = next((index for index in range(len(lines) - 1, -1, -1) if lines[index].startswith("╰")), 0)
+    top = bottom
+    while top and lines[top - 1].startswith("│"):
+        top -= 1
+    if not top or top == bottom or not lines[top - 1].startswith("╭"):
+        return None
+    rows = [line[1:].removesuffix("│").strip() for line in lines[top:bottom]]
+    text = _BLANKS.sub("", "".join([rows[0].removeprefix("❯")] + rows[1:]))
+    return "" if text == _COMPOSER_PLACEHOLDER else text
+
+
+def composer_holds(shown, prompt, before):
+    """입력칸에 보이는 글(shown)이 우리가 붙인 글인가. before = 붙이기 앞에 입력칸에 있던 글."""
+    ours = _BLANKS.sub("", prompt or "")
+    if not shown or not ours or shown == before:
+        return False
+    if ours in shown or len(_PASTE_CHIP.findall(shown)) > len(_PASTE_CHIP.findall(before or "")):
+        return True
+    return len(shown) >= _COMPOSER_MATCH_MIN and shown in ours  # 긴 글은 일부만 보인다
+
+
+def _tui_submit_screen():
+    """지금 화면. 견줄 화면이 없으면 "" 이다: 세션이 없어 못 읽었거나, 한 글자도 없는 답이다(tmux 는 빈
+    창도 줄마다 줄바꿈을 낸다)."""
+    try:
+        proc = _tmux("capture-pane", "-p", "-t", TMUX_PANE)
+    except Exception as exc:  # noqa: BLE001
+        print(f"{TUI_LOG_KEY} 입력칸 확인용 화면 읽기 실패: {exc}", file=sys.stderr)
+        return "\n"
+    return "" if getattr(proc, "returncode", 0) else getattr(proc, "stdout", "") or ""
+
+
+def _tui_wait_text_in_composer(payload, before):
+    """첫 제출키 앞. 붙인 글이 입력칸에 보일 때까지 3초 안에서 기다리고, 그때 보이는 글을 돌려준다.
+
+    before = 붙이기 바로 앞의 화면. 입력칸이 안 보이면(모르는 창) 제출키를 치지 않는다.
+    """
+    if not SUBMIT_SCREEN_GUARD:
+        return ""
+    was = composer_text(before)
+    screen = shown = None
+    for attempt in range(_COMPOSER_WAIT_TRIES):
+        if attempt:
+            time.sleep(0.1)
+        _tui_stop_if_card()
+        screen = _tui_submit_screen()
+        if not screen:
+            return ""  # 견줄 화면이 없으면 전처럼 한 번 친다
+        shown = composer_text(screen)
+        if composer_holds(shown, payload, was):
+            return shown
+    if shown and shown != was:
+        return shown  # 붙인 뒤에 입력칸의 글이 바뀌었다 = 우리 글이 사진 표시처럼 다르게 그려졌다
+    if shown is not None and screen == before:
+        # 붙인 뒤에 화면이 한 글자도 안 바뀌었다 = 화면으로는 알 수 없다. 카드가 없고 입력칸이 보이므로
+        # 전처럼 한 번 친다.
+        print(f"{TUI_LOG_KEY} 붙인 뒤 화면이 그대로다 — 제출키를 한 번만 친다", file=sys.stderr)
+        return ""
+    raise GrokExecError("붙인 글이 입력칸에 보이지 않아 제출이 안 됐다 — 그록 창을 확인해라")
+
+
+def _tui_text_still_waiting(prompt, seen):
+    """제출키를 다시 쳐도 되는가: 카드가 없고 우리 글이 입력칸에 남아 있다."""
+    if _tui_card_takes_keys():
+        return False
+    screen = _tui_submit_screen()
+    shown = composer_text(screen)
+    return not screen or bool(shown) and (shown == seen or composer_holds(shown, prompt, ""))
+
+
+def _tui_leftover_was_sent(payload, path):
+    """막혀서 입력칸에 남았던 글을 사람이 컴퓨터에서 직접 냈는가. 또 붙이면 같은 질문이 두 번 돈다."""
+    if _TUI_LEFTOVER.get("text") != payload or _TUI_LEFTOVER.get("path") != path:
+        return False
+    rows = _read_history_rows(path)[_TUI_LEFTOVER["baseline"]:]
+    return any(_BLANKS.sub("", _tui_user_query_text(row) or "") == _BLANKS.sub("", payload) for row in rows)
+
+
+def _tui_paste_and_submit(payload, path, baseline, confirm_submit=True):
+    """입력칸이 준비된 뒤의 공통 길: 붙이고, 글이 보이면 제출키를 치고, 들어갔는지 본다."""
+    before = _tui_submit_screen() if SUBMIT_SCREEN_GUARD else ""
+    # T-261225-085: 이름 없는 버퍼는 같은 tmux 서버의 다른 붙이기와 섞인다. 호출마다 제 이름을 쓴다.
+    buffer = "grok-paste-" + uuid.uuid4().hex
+    _tmux("load-buffer", "-b", buffer, "-", input_text=payload)
+    pasted = False
+    try:
+        _tui_stop_if_card()
+        proc = _tmux("paste-buffer", "-p", "-d", "-b", buffer, "-t", TMUX_PANE)
+        pasted = not getattr(proc, "returncode", 0)
+    finally:
+        if not pasted:  # 카드에 막혔거나 붙이지 못했다. 제 버퍼를 남기지 않는다
+            try:
+                _tmux("delete-buffer", "-b", buffer)
+            except Exception:  # noqa: BLE001
+                pass
+    time.sleep(TUI_SUBMIT_DELAY)
+    try:
+        seen = _tui_wait_text_in_composer(payload, before)  # first submit
+    except GrokCardBlocked:
+        _TUI_LEFTOVER.update(text=payload, path=path, baseline=baseline)
+        raise
+    _tui_send_submit_key()
+    if confirm_submit:
+        _tui_confirm_submit(payload, baseline, seen)
+
 
 REPLY_STYLE_INSTRUCTION = (
     "[Grok bridge reply style] 사용자 지시: 답변 끝에 추천답변 태그·복사용 후속 답변·확인 문구를 "
@@ -2731,23 +3233,27 @@ def _tui_paste(prompt, before_submit=None, *, confirm_submit=True, clear_compose
             f"TUI 세션 uuid 가 없다({TUI_SESSION_ID_FILE}) — {TUI_LAUNCHER} 로 기동해라"
         )
     path = tui_history_path()
+    if _tui_leftover_was_sent(payload, path):  # sent by hand
+        baseline = _TUI_LEFTOVER["baseline"]
+        _TUI_LEFTOVER.clear()
+        if before_submit:
+            before_submit(session_id, path, baseline)
+        return session_id, path, baseline
     baseline = len(_read_history_rows(path))
     # 세션 추종 뒤의 좌표를 제출·회수·재기동 복구가 함께 쓴다 (T-260907-046).
     # 핀만 옮기면 호출자는 초기화 전 일기장을 기다려 완성된 답도 놓친다.
     if before_submit:
         before_submit(session_id, path, baseline)
+    _tui_stop_if_card()
     with _isolate_os_clipboard_images():
         if clear_composer:
             _tui_clear_composer()
         else:
             # Empty composer was checked by model control; focus without cancelling.
+            _tui_stop_if_card()
             _tmux("send-keys", "-t", TMUX_PANE, "Space", "BSpace")
-        _tmux("load-buffer", "-", input_text=payload)
-        _tmux("paste-buffer", "-p", "-t", TMUX_PANE)
-        time.sleep(TUI_SUBMIT_DELAY)
-        _tui_send_submit_key()
-        if confirm_submit:
-            _tui_confirm_submit(payload, baseline)
+        _TUI_LEFTOVER.clear()
+        _tui_paste_and_submit(payload, path, baseline, confirm_submit)
     return session_id, path, baseline
 
 
@@ -2762,15 +3268,14 @@ def _tui_interrupt_paste(prompt):
     payload = with_reply_style_instruction((prompt or "").rstrip("\n"))
     if not payload:
         return
-    baseline = len(_read_history_rows(tui_history_path()))
+    _tui_stop_if_card()
+    path = tui_history_path()
+    baseline = len(_read_history_rows(path))
     with _isolate_os_clipboard_images():
+        _tui_stop_if_card()
         _tmux("send-keys", "-t", TMUX_PANE, "Space")
         time.sleep(TUI_SUBMIT_DELAY)
-        _tmux("load-buffer", "-", input_text=payload)
-        _tmux("paste-buffer", "-p", "-t", TMUX_PANE)
-        time.sleep(TUI_SUBMIT_DELAY)
-        _tui_send_submit_key()
-        _tui_confirm_submit(payload, baseline)
+        _tui_paste_and_submit(payload, path, baseline)
 
 
 def _send_now_markup(token, count):
@@ -3153,6 +3658,15 @@ def maybe_busy_inject_telegram(text, source):
     if prompt_open:
         print(f"{TUI_LOG_KEY} 그록 선택 창이 열려 있음 — busy 삽입 대신 대기열", file=sys.stderr)
         return False
+    # 질문·도구 허가 카드가 떠 있으면 글과 Enter 가 그 카드의 답이 된다(허가 카드의 기본 선택은 허락이다).
+    #   GRB_QUESTION_BUTTONS 와 상관없이 키를 하나도 넣지 않고 대기열로 보낸다 (T-261224-114).
+    if _ask_card_blocks_text():  # ask guard
+        print(f"{TUI_LOG_KEY} 그록 질문·허가 카드가 떠 있음 — busy 삽입 대신 대기열", file=sys.stderr)
+        _tell_card_first()
+        return False
+    # 앞서 막힌 우리 글이 입력칸에 남아 있으면 이 글이 그 뒤에 이어 붙는다. 같이 줄을 선다 (T-261225-034).
+    if _TUI_LEFTOVER:  # leftover guard
+        return False
     try:
         baseline = len(_read_history_rows(tui_history_path()))
     except Exception as exc:  # noqa: BLE001
@@ -3160,6 +3674,10 @@ def maybe_busy_inject_telegram(text, source):
         baseline = 0
     try:
         _tui_interrupt_paste(text)
+    except GrokCardBlocked:
+        print(f"{TUI_LOG_KEY} 넣는 사이 카드가 떴다 — busy 삽입 대신 대기열", file=sys.stderr)
+        _tell_card_first()
+        return False
     except Exception as exc:  # noqa: BLE001
         print(f"{TUI_LOG_KEY} busy 삽입 실패 — 큐로 넘김: {exc}", file=sys.stderr)
         return False
@@ -3317,8 +3835,9 @@ def _tui_wait_for_final(path, baseline, on_progress=None, rescue_prompt="", requ
     progress_mode = ""
     # 이 잡이 붙여넣은 질문이 붙여넣기 뒤 첫 턴인가 (None = 아직 모름, T-261013-033).
     turn_owner = None
+    card_watch = _CardWatch()
     task_id = getattr(getattr(on_progress, "__self__", None), "task_id", None)
-    session_id = os.path.basename(os.path.dirname(path)) if os.path.basename(path) == "chat_history.jsonl" else ""
+    session_id = _history_session_id(path)
     public_progress = _GrokPublicProgress(f"{path}:{baseline}:{request_text.strip()}",
                                           task_id=task_id, session_id=session_id)
 
@@ -3365,6 +3884,12 @@ def _tui_wait_for_final(path, baseline, on_progress=None, rescue_prompt="", requ
     while True:
         if _TUI_RESET.is_set():
             raise GrokExecError("/clear 로 레인을 되세웠다")
+        if _telegram_text_in_line():
+            card_watch.look()
+        path, baseline, moved_to_store = _tui_prefer_session_store(path, baseline)
+        if moved_to_store and turn_watch is not None:
+            # 넣을 때 파일이 없던 새 대화다. 지금 도는 턴은 이 글의 턴이다.
+            turn_watch = _turn_watch_for(path, session_id, open_turn=True)
         rows, baseline = _tui_rebaseline_if_compacted(path, baseline)
         fresh = _request_rows(rows[baseline:])
         public_delivered = public_progress.flush(fresh)
@@ -3420,6 +3945,12 @@ def _tui_wait_for_final(path, baseline, on_progress=None, rescue_prompt="", requ
         if (ended and ended["outcome"] == "cancelled" and ended["trigger"] in USER_CANCEL_TRIGGERS
                 and time.time() - ended["at"] >= TUI_TURN_END_GRACE):
             raise GrokTurnCancelled(ended["trigger"])
+        # 새 그록: 화면은 쉬는데 기록에 답이 없다 — 거절·취소로 말 없이 끝난 턴이다 (T-261225-088).
+        #   종전에는 180초 무진전까지 기다려서 그동안 다음 글이 못 들어갔다. 기록이 화면보다 늦을 수
+        #   있어 유예를 두고, 방금 읽은 것이 지금 파일의 것일 때만 놓는다. 답이 있으면 위에서 이미 돌려줬다.
+        if (ended and ended["outcome"] == SCREEN_REST and _history_read_ok(path)
+                and time.time() - ended["at"] >= TUI_TURN_END_GRACE):
+            raise GrokTurnCancelled(SCREEN_REST)
         now = time.time()
         if TUI_STALL_ALERT_SEC:
             for call_id, detail in open_calls.items():
@@ -3563,7 +4094,7 @@ def run_grok_tui(prompt, on_progress=None, source=None):
 
     def remember_submission(session_id, path, baseline):
         # 네이티브 턴 경계의 기준선도 첫 tmux 입력 전에 잰다 (T-261013-033).
-        watch_box["watch"] = _GrokTurnWatch(_tui_events_path(path), session_id)
+        watch_box["watch"] = _turn_watch_for(path, session_id)
         # 세션 추종 뒤, 첫 tmux 입력 전에 기록해야 재기동도 같은 턴을 회수한다.
         _tui_inflight_write(
             {
@@ -3575,7 +4106,17 @@ def run_grok_tui(prompt, on_progress=None, source=None):
             }
         )
 
-    session_id, path, baseline = _tui_paste(prompt, before_submit=remember_submission)
+    # 카드를 기다린 뒤라면 허락받은 턴이 돌고 있을 수 있다. 빈 입력칸의 C-c 는 그 턴을 멈추므로 비울 것이
+    # 없으면 비우기를 건너뛴다 (T-261225-034).
+    waited = _CARD_WAITED.is_set()
+    _CARD_WAITED.clear()
+    try:
+        session_id, path, baseline = _tui_paste(
+            prompt, before_submit=remember_submission,
+            clear_composer=not (waited and model_composer_state() == "empty"))
+    except GrokCardBlocked:
+        _tui_inflight_clear()  # 넣지 않은 질문의 답을 재기동 뒤에 기다리지 않는다
+        raise
     # rescue_prompt = 실패했을 때 「이 답이 ★내 질문의 답인가」를 대조할 원문 (T-260825-003).
     # request_text = 이 질문이 적힌 구간만 성공이다. 다른 프로세스·이전 최종답은 제외한다.
     answer = _tui_wait_for_final(
@@ -3943,7 +4484,49 @@ def current_tui_model():
     return str(current_tui_model_settings().get("current_model_id") or "")
 
 
+_ASKED_MODEL = re.compile(r"([^\[\]\s]+)(?:\[([^\[\]]*)\])?")
+
+
+def _session_model_settings():
+    """새 그록(2.0)이 대화 폴더에 적는 지금 모델. 그 파일이 없거나 옛 그록의 것이 더 새로우면 {} (T-261225-107).
+
+    /model 이 되면 세 파일이 0.2초 안에 차례로 바뀐다(2.0.25 실측).
+      grok-session-model   grok-4.7
+      grok-session-effort  grok-4.7 다음 줄에 low
+      grok-asked-model     grok-4.7[context=256k,reasoning_effort=low,fast=false]
+    모델 이름이 grok-session-model 과 다른 파일은 아직 안 바뀐 것이라 쓰지 않는다. 못 읽은 값은 넣지 않는다.
+    grok-asked-model 은 다음 턴이 돌면 지워진다. 그 뒤에는 창 크기와 빠름을 모른다.
+    """
+    folder = os.path.dirname(_session_store_path(tui_session_id()))
+    named = os.path.join(folder, "grok-session-model")
+    old = os.path.join(os.path.dirname(tui_history_path() or ""), "summary.json")
+    try:
+        if not folder or os.path.isfile(old) and os.stat(old).st_mtime_ns > os.stat(named).st_mtime_ns:
+            return {}  # older Grok wrote last
+    except OSError:
+        return {}
+    model = _read(named)
+    if not model:
+        return {}
+    found = {"current_model_id": model}
+    effort = _read(os.path.join(folder, "grok-session-effort")).split("\n")
+    if len(effort) == 2 and effort[0] == model:  # same model
+        found["reasoning_effort"] = effort[1].strip()
+    asked = _ASKED_MODEL.fullmatch(_read(os.path.join(folder, "grok-asked-model")))
+    if asked and asked[1] == model:  # same asked model
+        values = dict(pair.partition("=")[::2] for pair in (asked[2] or "").split(","))
+        size = re.fullmatch(r"([1-9]\d{0,6})([km])", values.get("context", ""))
+        if size:
+            found["context_window"] = int(size[1]) * _MODEL_WINDOW_UNITS[size[2]]
+        if values.get("fast") in ("true", "false"):
+            found["fast"] = values["fast"] == "true"
+    return found
+
+
 def current_tui_model_settings():
+    current = _session_model_settings()
+    if current:
+        return current
     try:
         path = os.path.join(os.path.dirname(tui_history_path()), "summary.json")
         with open(path, encoding="utf-8") as fh:
@@ -3953,11 +4536,67 @@ def current_tui_model_settings():
         return {}
 
 
+def _models_cache_path():
+    """모델 목록 파일. 새 그록(2.0)은 agent-host/ 안에 둔다. 둘 다 있으면 나중에 쓰인 것이다 (T-261225-089)."""
+    found = []
+    for rank, parts in enumerate((("models_cache.json",), ("agent-host", "models_cache.json"))):
+        path = os.path.join(GROK_HOME_EFFECTIVE, *parts)
+        try:
+            found.append((os.stat(path).st_mtime_ns, rank, path))
+        except OSError:
+            continue
+    if not found:
+        raise FileNotFoundError("models_cache.json")
+    return max(found)[2]  # newest catalog
+
+
+# 새 목록에서 effort 를 고르는 칸의 이름은 모델마다 다르다(2.0.25 실물 목록 60개).
+_MODEL_EFFORT_IDS = ("reasoning_effort", "effort", "reasoning")
+_MODEL_WINDOW_UNITS = {"k": 1000, "m": 1000000}
+
+
+def _new_model_settings(entry):
+    """새 그록 목록의 모델 하나. 고를 수 있는 값은 parameterDefinitions 에 있다.
+
+    그 칸이 없으면 창 크기는 두 한도(보통·max)에서 읽고, effort 는 지어내지 않는다. 창 크기가 하나뿐이면
+    고를 것이 없다: 그록은 모델이 창 크기를 둘 이상 줄 때만 /model 뒤에 창 크기를 받는다(2.0.25 설명서).
+    fast 는 「빠름」을 켜고 끌 수 있는 모델에만 넣는다 (T-261225-107).
+    """
+    choices, fast = {}, False
+    for item in entry.get("parameterDefinitions") or []:
+        listed = item["parameterType"].get("enumParameter")
+        if listed is not None:
+            choices[item["id"]] = [row["value"] for row in listed["values"]]
+        elif item["id"] == "fast" and item["parameterType"].get("booleanParameter") is not None:
+            fast = True
+    if "context" in choices:
+        sizes = [re.fullmatch(r"([1-9]\d{0,6})([km])", value) for value in choices["context"]]
+        if not all(sizes):
+            raise ValueError("invalid context windows")
+        windows = [int(size[1]) * _MODEL_WINDOW_UNITS[size[2]] for size in sizes]
+    else:
+        limits = [entry.get(key) for key in ("contextTokenLimit", "contextTokenLimitForMaxMode")]
+        windows = [value for value in limits if value is not None]
+        if any(type(value) is not int or value <= 0 for value in windows):
+            raise ValueError("invalid context windows")
+    windows = list(dict.fromkeys(windows))
+    efforts = next((choices[key] for key in _MODEL_EFFORT_IDS if key in choices), None)
+    if efforts is not None and (not efforts or not all(
+            isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", value) for value in efforts)):
+        raise ValueError("invalid effort")
+    found = {"windows": windows if len(windows) > 1 else [],  # no window choice
+             "efforts": list(dict.fromkeys(efforts or []))}
+    return dict(found, fast=True) if fast else found
+
+
 def available_model_settings(model):
     """Use the effective account's CLI cache, refreshed by available_models()."""
     try:
-        with open(os.path.join(GROK_HOME_EFFECTIVE, "models_cache.json"), encoding="utf-8") as fh:
-            info = json.load(fh)["models"][model]["info"]
+        with open(_models_cache_path(), encoding="utf-8") as fh:
+            models = json.load(fh)["models"]
+        if model not in models:  # 새 목록은 "0001" 같은 번호로 묶고 이름을 안에 적는다
+            return _new_model_settings(next(entry for entry in models.values() if entry.get("name") == model))
+        info = models[model]["info"]
         windows = info.get("context_windows") or [info["context_window"]]
         if (not isinstance(windows, list) or not windows
                 or any(type(value) is not int or value <= 0 for value in windows)):
@@ -3975,11 +4614,13 @@ def available_model_settings(model):
             if not efforts:
                 raise ValueError("missing efforts")
         return {"windows": list(dict.fromkeys(windows)), "efforts": efforts}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as exc:
         raise GrokExecError("model settings catalog unavailable") from exc
 
 
 def _model_window_label(value):
+    if value is None:
+        return "—"  # 고를 창 크기가 없는 모델
     return f"{value // 1000}K" if value % 1000 == 0 else str(value)
 
 
@@ -4035,7 +4676,7 @@ def begin_model_choice(model):
             if len(options["windows"]) > 1:
                 _send_model_option_card(selection, "window")
             else:
-                selection["window"] = options["windows"][0]
+                selection["window"] = next(iter(options["windows"]), None)
                 _advance_model_choice(selection)
         except (GrokExecError, OSError, subprocess.SubprocessError):
             deliver_mesh_event("copy_content", tr('모델 설정 목록을 확인하지 못했습니다. /model로 다시 확인하세요.'))
@@ -4145,8 +4786,13 @@ def _composer_parts(raw_line):
     return ("".join(typed).strip(), "".join(ghost).strip())
 
 
-# macOS 노드 2026-09-23 실캡처 때의 grok. 버전이 달라지면 입력칸을 다시 찍어 이 값을 갱신한다.
-SUGGESTION_CAPTURE_GROK_VERSION = "1.0.41"
+# 입력칸을 실제로 찍어 맞춰 본 grok 판. 버전이 달라지면 입력칸을 다시 찍어 이 값을 갱신한다.
+# 이 판의 실캡처 표본 tests/fixtures/grok_<판>_composer_{empty,draft}.ansi 가 있어야 시험이 통과한다.
+# 1.0.41(macOS 노드 2026-09-23) = 기울임 제안 표본. 1.0.87(제어 노드 2026-11-16) = 빈 칸·초안 표본.
+# 1.0.87 은 설정 「Prompt suggestions」 On·GROK_PROMPT_SUGGESTIONS=1 로 세 번 답을 받아도 제안 글을 띄우지 않았다.
+# 제어 노드 그록 기록에도 11/07(1.0.66)부터 제안 줄이 0건이다. 그래서 제안 표본은 1.0.41 것을 그대로 쓴다.
+# 제안 글이 다시 뜨면 그 화면을 찍어 표본을 더한다 (T-261116-018).
+SUGGESTION_CAPTURE_GROK_VERSION = "1.0.87"
 
 
 def _footer_accepts_suggestion(lines, box_index):
@@ -4236,6 +4882,37 @@ def handle_model_command(text):
             deliver_mesh_event("copy_content", tr('모델 목록 조회 실패. 잠시 후 /model로 다시 확인하세요.'))
 
 
+def _model_now(settings):
+    """지금 모델을 읽은 만큼만 적는다. 모르는 값은 적지 않는다."""
+    known = [_model_window_label(settings["context_window"])] if settings.get("context_window") else []
+    known += [settings["reasoning_effort"]] if settings.get("reasoning_effort") else []
+    known += ["Fast"] if settings.get("fast") else []
+    return settings["current_model_id"] + (f" ({', '.join(known)})" if known else "")
+
+
+def _model_change_unconfirmed(command, before):
+    """요청한 설정이 제때 확인되지 않았다. 남은 명령을 치우고, 본 것만 적은 글을 돌려준다. 키를 더 고르지 않는다.
+
+    그록이 더 고르라고 물으면 명령이 입력칸에 남는다. 그대로 두면 다음 /model 이 모두 거절된다.
+    """
+    def left():
+        return composer_text(_tui_submit_screen()) == _BLANKS.sub("", command)
+
+    lines = []
+    asks = left()
+    if asks:  # our command is still typed
+        _tui_clear_composer()
+        lines.append(tr('모델을 바꾸지 못했습니다. 컴퓨터에서 골라 주세요.'))
+        if left():
+            lines.append(tr('입력칸에 /model 명령이 남아 있습니다. 컴퓨터에서 지워 주세요.'))
+    now = _session_model_settings()
+    if not now:
+        return "\n".join(lines) or tr('모델 변경 결과 미확인. 자동 재전송하지 않았습니다. /model로 현재 상태를 확인하세요.')
+    if not asks:
+        lines.append(tr('모델이 안 바뀌었습니다.') if now == before else tr('요청한 설정대로 바뀐 것을 확인하지 못했습니다.'))
+    return "\n".join(lines + [tr('지금 모델은 {now}입니다.', now=_model_now(now))])
+
+
 def apply_model_choice(model, *, context_window=None, effort=None, expected_session=None):
     """Model control has no assistant turn/history answer; verify CLI metadata instead."""
     # A fresh, session-bound human picker may change settings without resuming
@@ -4250,8 +4927,14 @@ def apply_model_choice(model, *, context_window=None, effort=None, expected_sess
         if model not in available_models():
             deliver_mesh_event("copy_content", tr('선택할 수 없는 모델입니다. /model 목록을 다시 확인하세요.'))
             return
-        if context_window is not None or effort is not None:
+        try:
             options = available_model_settings(model)
+        except GrokExecError:
+            if context_window is not None or effort is not None:
+                raise
+            options = {}
+        fast = bool(options.get("fast"))
+        if context_window is not None or effort is not None:
             if ((context_window is not None and context_window not in options["windows"])
                     or (effort is not None and effort not in options["efforts"])):
                 raise GrokExecError("settings no longer available")
@@ -4278,10 +4961,12 @@ def apply_model_choice(model, *, context_window=None, effort=None, expected_sess
         if state != "empty":
             deliver_mesh_event("copy_content", tr('터미널이 대기 상태가 아니거나 작성 중인 입력이 있습니다. 변경하지 않았습니다.'))
             return
-        if context_window is None and effort is None and current_tui_model() == model:
+        if (context_window is None and effort is None and current_tui_model() == model
+                and (not fast or current_tui_model_settings().get("fast") is False)):
             deliver_mesh_event("copy_content", tr('현재 세션은 이미 {v0}입니다.', v0=model))
             return
-        command = f"/model {model}"
+        # 「빠름」이 있는 모델은 값을 안 적으면 그록이 한 번 더 묻는다. 빠름은 사용량을 더 쓰므로 늘 끈다.
+        command = f"/model {model}" + ("[fast=false]" if fast else "")  # standard speed
         if context_window is not None:
             command += f" {context_window}"
         if effort is not None:
@@ -4290,30 +4975,610 @@ def apply_model_choice(model, *, context_window=None, effort=None, expected_sess
             if expected_session is not None and sid != expected_session:
                 raise GrokExecError("session changed before model submission")
         kwargs = {"before_submit": before_submit} if expected_session is not None else {}
+        before = _session_model_settings()
+        detailed = context_window is not None or effort is not None or fast
         _tui_paste(command, confirm_submit=False, clear_composer=False, **kwargs)
         deadline = time.monotonic() + MODEL_VERIFY_TIMEOUT
         while True:
-            settings = current_tui_model_settings() if context_window is not None or effort is not None else {}
+            settings = current_tui_model_settings() if detailed else {}
             if (current_tui_model() == model
                     and (expected_session is None or tui_session_id() == expected_session)
                     and (context_window is None or settings.get("context_window") == context_window)
                     and (effort is None or settings.get("reasoning_effort") == effort)
-                    and (context_window is None or model_composer_state() in ("empty", "ghost"))):
-                if context_window is not None:
+                    and (not fast or settings.get("fast") is False)
+                    and (not detailed or model_composer_state() in ("empty", "ghost"))):
+                if context_window is not None or effort is not None:
                     body = tr('모델 설정 확인: {model}\n컨텍스트: {window}\neffort: {effort}',
                               model=model, window=_model_window_label(context_window), effort=effort or "—")
                 else:
                     body = tr('모델 변경 확인: {v0}\nCLI 기본 모델도 함께 변경됩니다.', v0=model)
+                if fast:
+                    body += "\n" + tr('빠름(Fast): 끔')
                 deliver_mesh_event("copy_content", body)
                 return
             if time.monotonic() >= deadline:
-                deliver_mesh_event("copy_content", tr('모델 변경 결과 미확인. 자동 재전송하지 않았습니다. /model로 현재 상태를 확인하세요.'))
+                deliver_mesh_event("copy_content", _model_change_unconfirmed(command, before))
                 return
             time.sleep(0.1)
     except (GrokExecError, OSError, subprocess.SubprocessError):
         deliver_mesh_event("copy_content", tr('모델 변경 결과 미확인. 터미널 상태를 확인하세요.'))
     finally:
         GROK_LOCK.release()
+
+
+# ── 그록의 질문·도구 허가에 텔레그램 단추로 답하기 (T-261224-114) ────────────────
+# 그록이 질문 카드나 도구 허가 카드를 띄우면 그 내용과 보기 단추를 텔레그램에 한 장 보내고,
+# 누른 단추의 숫자 키 하나를 그록 창에 넣는다. 카드 읽기는 합친 판(unified bridge)의 그록
+# 화면 읽기와 같은 모양이다(그록 2.0.25 실물 화면). 합친 판과 달리 저장 파일은 읽지 않고 화면만 본다.
+#   1. 키를 넣기 바로 전에 화면을 다시 읽는다. 텔레그램에 보낸 그 카드가 아니면 넣지 않는다.
+#   2. 「항상 허락」 줄은 읽지 않는다. 단추는 「이번 한 번 허락」과 「거절」뿐이다.
+#   3. 명령이 잘려 보이거나, 무엇을 고치는지 화면에서 알 수 없으면 허락 단추를 만들지 않는다.
+#      낮은 창의 긴 명령은 제목 줄(›)이 안 보인다. 그때도 잘린 명령이다(_ask_cut_permit_card).
+#   4. 여러 개를 고르는 질문과 직접 쓰는 답은 컴퓨터에서 답한다.
+#   5. 창이 스크롤돼 있으면(copy-mode) tmux 가 키를 그록에 주지 않는다. 넣지 않고 단추를 살려 둔다.
+#   6. 키를 넣지 않고 닫은 카드도 같은 질문이 계속 떠 있으면 잠시 뒤 새 카드로 한 번 다시 묻는다.
+#   7. 카드가 떠 있는 동안 텔레그램 글은 창에 넣지 않는다(maybe_busy_inject_telegram, _tui_stop_if_card).
+#      끄는 값과 상관없다. 글은 카드가 닫힌 뒤에 들어간다(_hold_until_card_closes).
+# 끄기: GRB_QUESTION_BUTTONS=0. 꺼 두면 단추를 위한 화면 읽기도 하지 않는다.
+QUESTION_BUTTONS = bool_env("GRB_QUESTION_BUTTONS", True)
+QUESTION_BUTTONS_INTERVAL = float_env("GRB_QUESTION_BUTTONS_INTERVAL", 2.0)
+# 답을 넣은 뒤 이 시간이 지나도 같은 카드가 그대로면 새 카드로 다시 묻는다.
+QUESTION_BUTTONS_SETTLE_SEC = float_env("GRB_QUESTION_BUTTONS_SETTLE_SEC", 3.0)
+QUESTION_CALLBACK_PREFIX = "grb-ask:"
+_ASK_MISS_TICKS = 2  # 화면을 다시 그리는 한 틱은 카드가 사라진 것으로 보지 않는다
+# 못 간 것이 확실한 발신만 다시 보낸다. 갔는지 모르는 발신을 다시 보내면 같은 질문이 두 장 간다.
+_ASK_SEND_FAILED = frozenset({"failed", "flood_cooldown", "budget_exhausted"})
+_ASK_RESEND_SEC = 30.0
+_ASK_RESEND_MAX = 3
+_ASK_SUBJECT_MAX = 1500  # 이보다 긴 명령은 텔레그램에서 다 보기 어렵다
+_ASK_LOCK = threading.RLock()
+_ASK_CARD = None  # 텔레그램에 보낸 카드 하나
+_ASK_SEEN = None  # 바로 앞 틱에 본 카드
+_ASK_MISSES = 0
+
+# 카드. 줄마다 앞에 ┃ 가 있고, 바로 밑의 한 줄이 지금 듣는 키를 알려 준다.
+_ASK_ROW = re.compile(r"\s*┃(.*)")
+_ASK_CHOICE = re.compile(r"  (\d|[a-z]) ([(\[])(.)[)\]] (.*)")
+_ASK_COUNT = re.compile(r"  (?:\[(\d+)/(\d+)\] )?↑/↓ navigate\b")
+_ASK_PERMIT = re.compile(r"  (\d| ) \((.)\) (.*)")
+_ASK_COMMAND = re.compile(r"  [│┆] ?(.*)")
+_ASK_PERMIT_KEYS = re.compile(r"(?:(\d)/(\d):select|Tab:permission)\b")  # 허가 카드 바로 밑의 안내 줄
+_ASK_FREEFORM, _ASK_FREEFORM_HINT = "z", "Type your answer here"
+_ASK_CUT = "… Ctrl+F to expand"
+# 카드가 떠 있는가 — 합친 판의 그록 화면 읽기와 같은 판정이다. 온전히 못 읽은 카드도 잡는다.
+_ASK_ASKING = re.compile(r"^\W*waiting (?:on|for) answers\b", re.IGNORECASE | re.MULTILINE)
+_ASK_APPROVAL = re.compile(r"^\s*┃\s*(?:\d\s*)?\(.\) No, reject\b", re.MULTILINE)  # 도구 허가 카드의 보기 하나
+_ASK_LIVE_LINES = 16  # 위쪽은 지난 대화다
+_ASK_ALLOW_ONCE = ("Yes, proceed", "Yes", "Yes, allow once")  # 이번 한 번만 허락하는 보기
+_ASK_REJECT = "No, reject"
+_ASK_SUBJECTS = (
+    ("edit", re.compile(r"Allow Edit to (.+)\?")),
+    ("delete", re.compile(r"Allow Delete (.+)\?")),
+    ("fetch", re.compile(r"Allow Fetch: (.+)\?")),
+)
+# 요금·결제 뜻이 있는 질문. 폰에서 잘못 누르면 돈이 들 수 있으므로 단추를 만들지 않는다 (T-261225-107).
+_ASK_MONEY = re.compile(
+    r"\b(?:pric(?:e|es|ed|ing)|billing|billed|spend(?:ing)?|(?:usage|spend|limit) (?:limit|cap|increase)|(?:increase|raise) (?:\w+ ){0,2}limit|"
+    r"on-demand|overages?|upgrad(?:e|es|ing)|buy(?:ing)?|purchas(?:e|es|ing)|pay(?:ing|ment|ments)?|paid|charg(?:e|es|ed|ing)|"
+    r"costs?|fees?|credits?|checkout|trial|subscribe|subscriptions?|supergrok)\b|[$₩€]\s?\d|"
+    # 사용량 한도 카드의 표시. 단추 이름은 서버가 바꿀 수 있어서 제목, 늘 있는 보기, 계정 쪽 주소로도 알아본다.
+    r"\bResubmit the last prompt\b|\b(?:hit|reached) (?:your|the) (?:[\w-]+ ){0,4}(?:limit|cap)\b|\bout of (?:[\w-]+ )?usage\b|"
+    r"\b(?:cursor|grok)\.com\b|"
+    r"결제|요금|구매|유료|충전|구독|비용|과금|청구|가격|체험|한도", re.IGNORECASE)
+# 새 문구는 여기 둔다 (영어, 한국어).
+_ASK_TEXT = {
+    "permit": ("Grok asks to use a tool this one time.", "그록이 도구를 이번 한 번 써도 되는지 물어봐요."),
+    "command": ("Command", "명령"),
+    "edit": ("File to edit", "고칠 파일"),
+    "delete": ("File to delete", "지울 파일"),
+    "fetch": ("Web address to read", "읽을 웹 주소"),
+    "allow": ("Allow once", "이번 한 번 허락"),
+    "deny": ("Deny", "거절"),
+    "deny_only": (
+        "Telegram cannot show all of this request, so only Deny is here. To allow it, check the computer screen.",
+        "텔레그램에서 내용을 다 볼 수 없어서 거절 단추만 있어요. 허락은 컴퓨터 화면에서 확인하고 해 주세요.",
+    ),
+    "multi": ("This question takes several answers. Answer it on the computer.",
+              "여러 개를 고르는 질문이에요. 컴퓨터에서 답해 주세요."),
+    "money": ("One of the choices may cost money, so no buttons were sent. Answer it on the computer.",
+              "돈이 들 수 있는 선택이 있어서 단추를 보내지 않았어요. 컴퓨터에서 답해 주세요."),
+    "freeform": ("To write your own answer, use the computer.", "직접 쓰는 답은 컴퓨터에서 적어 주세요."),
+    "sent": ("Entered: {label}", "답을 넣었어요: {label}"),
+    "stale": ("This question has already passed. Nothing was entered.", "이미 지나간 질문이에요. 답을 넣지 않았어요."),
+    "unfocused": ("The computer has something else selected, so nothing was entered. Answer on the computer.",
+                  "컴퓨터에서 질문 밖의 다른 곳을 고른 상태라 답을 넣지 않았어요. 컴퓨터에서 답해 주세요."),
+    "in_use": ("An answer is being typed on the computer, so nothing was entered. Answer there.",
+               "컴퓨터에서 답을 적는 중이라 넣지 않았어요. 컴퓨터에서 답해 주세요."),
+    "unreadable": ("Could not read the Grok screen, so nothing was entered. Try again in a moment.",
+                   "그록 화면을 읽지 못해 답을 넣지 않았어요. 잠시 뒤 다시 눌러 주세요."),
+    "uncertain": ("Could not confirm the answer went in. Check the computer screen before answering again.",
+                  "답이 들어갔는지 확인하지 못했어요. 다시 답하기 전에 컴퓨터 화면을 확인해 주세요."),
+    "scrolled": ("Your answer was not entered, because the window on the computer is scrolled up. "
+                 "Scroll it to the bottom, then press again.",
+                 "컴퓨터에서 창을 위로 올려 둬서 답을 넣지 못했어요. 창을 맨 아래로 내린 뒤 다시 눌러 주세요."),
+    "held": ("Grok is waiting on a card. Please answer the card first. Your message goes in after the card closes.",
+             "그록이 카드의 답을 기다리고 있어요. 카드에 먼저 답해 주세요. 보낸 글은 카드가 닫히면 넣을게요."),
+    "held_unreadable": ("Could not read the Grok screen, so your message is waiting. It goes in once the screen can be read.",
+                        "그록 화면을 읽지 못해 보낸 글이 기다리고 있어요. 화면이 읽히면 넣을게요."),
+    "waiting": ("Waiting for the card to be answered.", "카드의 답을 기다리는 중이에요."),
+    "pending": ("This card is still being sent. Press again in a moment.",
+                "카드를 보내는 중이에요. 잠시 뒤 다시 눌러 주세요."),
+}
+
+
+def _ask_tr(key, **values):
+    english, korean = _ASK_TEXT[key]
+    text = korean if getattr(LANGUAGE, "code", "en") == "ko" else english
+    return text.format(**values) if values else text
+
+
+def read_ask_card(captured):
+    """화면 맨 아래의 질문 카드나 허가 카드. 하나라도 모르는 모양이면 None."""
+    shown = []
+    for line in (captured or "").splitlines():
+        line = _strip_ansi(line).replace("\u00a0", " ").rstrip()
+        if line.strip():
+            shown.append(line)
+    if len(shown) < 2 or _ASK_ROW.match(shown[-1]) or not _ASK_ROW.match(shown[-2]):
+        return None
+    keys = shown[-1].strip()
+    start = len(shown) - 1
+    while start and _ASK_ROW.match(shown[start - 1]):
+        start -= 1
+    rows = [_ASK_ROW.match(line).group(1).rstrip() for line in shown[start:-1]]
+    if any(row.startswith("  ›  ") for row in rows):
+        return _ask_permit_card(rows, keys)
+    return _ask_question_card(rows, keys) or _ask_cut_permit_card(rows, keys)
+
+
+def ask_card_on_screen(captured):
+    """질문 카드나 도구 허가 카드가 떠 있는가. 온전히 못 읽은 카드도 센다."""
+    shown = [line for line in (_strip_ansi(raw).replace("\u00a0", " ").rstrip()
+                               for raw in (captured or "").splitlines()) if line.strip()]
+    live = "\n".join(shown[-_ASK_LIVE_LINES:])
+    return bool(_ASK_ASKING.search(live) or _ASK_APPROVAL.search(live)) or read_ask_card(captured) is not None
+
+
+def _ask_card_blocks_text():
+    """지금 창에 글을 넣으면 안 되는가. 화면을 못 읽으면 넣지 않는 쪽이다.
+
+    하나만 예외다: tmux 세션이 아예 없어서 못 읽은 것이면 카드도 없다. 그때는 막지 않고
+    이 막음이 생기기 전과 같은 길로 보낸다 (T-261224-114 검수 r2).
+    """
+    try:
+        proc = _tmux("capture-pane", "-p", "-t", TMUX_PANE)
+    except Exception as exc:  # noqa: BLE001
+        print(f"{TUI_LOG_KEY} 카드 확인용 화면 읽기 실패: {exc}", file=sys.stderr)
+        return True
+    if getattr(proc, "returncode", 0):
+        return tui_session_alive()  # ask capture failed
+    blocked = ask_card_on_screen(getattr(proc, "stdout", "") or "")
+    if not blocked:
+        _CARD_TOLD.clear()  # 다음에 뜨는 카드는 다시 알린다
+    return blocked
+
+
+# 「카드에 먼저 답해 주세요」를 이미 보낸 카드. 같은 카드에는 한 번만 보낸다 (T-261225-034).
+_CARD_TOLD = {}
+# 카드가 닫히기를 기다렸다가 넣는 첫 글이다.
+_CARD_WAITED = threading.Event()
+_CARD_HOLD_POLL_SEC = 1.0
+_CARD_HOLD_BEAT_SEC = 60.0
+
+
+def _tell_card_first():
+    """막힌 글이 있다고 알린다. 카드가 그 사이 닫혔으면 알리지 않는다."""
+    try:
+        proc = _tmux("capture-pane", "-p", "-t", TMUX_PANE)
+        unread = bool(getattr(proc, "returncode", 0))
+        screen = "" if unread else getattr(proc, "stdout", "") or ""
+        if not unread and (not ask_card_on_screen(screen) or composer_text(screen) is not None):
+            return
+        card = read_ask_card(screen)
+        mark = _ask_print(card) if card else unread
+        with _ASK_LOCK:
+            if mark in _CARD_TOLD:
+                return
+            _CARD_TOLD[mark] = True
+        deliver_mesh_event("copy_content", _ask_tr("held_unreadable" if unread else "held"))
+    except Exception as exc:  # noqa: BLE001 — 안내를 못 보내도 글은 기다린다
+        print(f"{TUI_LOG_KEY} 카드 먼저 안내 실패: {exc}", file=sys.stderr)
+
+
+class _CardWatch:
+    """글이 기다리는 동안 카드가 바뀌면 그 카드에도 안내를 한 번 보낸다 (T-261225-089).
+
+    기다리는 고리가 돌 때마다 look() 을 부른다. 두 번 이어서 같은 모양으로 읽힌 카드만 센다. 카드가
+    두 번 이어서 안 보이면 닫힌 것이다. 그 뒤에 뜬 카드는 모양이 같아도 새 카드다.
+    """
+
+    def __init__(self):
+        self.seen, self.told, self.misses = None, set(), 0
+
+    def look(self):
+        try:
+            proc = _tmux("capture-pane", "-p", "-t", TMUX_PANE)
+            if getattr(proc, "returncode", 1):
+                return
+            screen = proc.stdout or ""
+            if not ask_card_on_screen(screen) or composer_text(screen) is not None:
+                self.seen = None
+                self.misses += 1
+                if self.misses == _ASK_MISS_TICKS:
+                    self.told.clear()
+                    _CARD_TOLD.clear()
+                return
+            self.misses = 0
+            card = read_ask_card(screen)
+            mark = _ask_print(card) if card else None  # 온전히 못 읽은 카드는 바뀐 것인지 알 수 없다
+            stable, self.seen = mark is not None and self.seen == mark, mark
+            if stable and mark not in self.told:  # next card
+                self.told.add(mark)
+                _tell_card_first()  # 이미 알린 카드면 보내지 않는다
+        except Exception as exc:  # noqa: BLE001 — 안내를 못 보내도 글은 기다린다
+            print(f"{TUI_LOG_KEY} 바뀐 카드 안내 실패: {exc}", file=sys.stderr)
+
+
+def _telegram_text_in_line():
+    """창에 아직 못 들어가고 줄을 선 텔레그램 글이 있는가. 이미 들어간 글의 회수 잡은 세지 않는다."""
+    with JOBS.mutex:
+        jobs = list(JOBS.queue)
+    return any(job[0] == "telegram" and (len(job) < 3 or job[2].get("kind") != "injected_harvest") for job in jobs)
+
+
+def _hold_until_card_closes():
+    """막힌 글을 든 채 카드가 닫히기를 기다린다. /clear 가 오면 대기열의 글처럼 버린다.
+
+    기다리는 동안 이 글은 「도는 잡」이 아니다. 그래야 컴퓨터에서 시작한 턴이 계속 폰에 보이고, 뒤에 온
+    글이 앞질러 들어가지 않고 줄을 선다.
+    """
+    _TUI_RESET.clear()
+    active = _TUI_JOB_ACTIVE.is_set()
+    _TUI_JOB_ACTIVE.clear()
+    print(f"{TUI_LOG_KEY} 그록 카드가 떠 있음 — 글이 기다린다", file=sys.stderr)
+    _tell_card_first()
+    card_watch = _CardWatch()
+    misses, beat = 0, time.monotonic()
+    try:
+        # 카드를 다시 그리는 한 장면은 닫힌 것으로 보지 않는다.
+        while misses < _ASK_MISS_TICKS:
+            time.sleep(_CARD_HOLD_POLL_SEC)
+            if _TUI_RESET.is_set():
+                raise GrokExecError("/clear 로 레인을 되세웠다")
+            misses = 0 if _tui_card_takes_keys() else misses + 1
+            card_watch.look()
+            if time.monotonic() - beat >= _CARD_HOLD_BEAT_SEC:
+                beat = time.monotonic()
+                health_mark(last_job_started_at=time.time())  # 워커는 살아 있다. 멈춤 경보를 울리지 않게 한다
+    finally:
+        if active:
+            _TUI_JOB_ACTIVE.set()
+    _CARD_WAITED.set()
+
+
+def _ask_window_mode():
+    """tmux 의 #{pane_in_mode}. "0" 이 아니면 스크롤된 창이라 키가 그록에 가지 않는다. 못 읽으면 None."""
+    try:
+        proc = _tmux("display-message", "-p", "-t", TMUX_PANE, "#{pane_in_mode}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"{TUI_LOG_KEY} 질문 단추 창 상태 읽기 실패: {exc}", file=sys.stderr)
+        return None
+    value = "" if getattr(proc, "returncode", 1) else (proc.stdout or "").strip()
+    return value if value.isdigit() else None
+
+
+def _ask_send_failed(mesh_result):
+    """못 간 것이 확실한가. 결과가 없거나 섞였으면 갔는지 모르는 것이다."""
+    deliveries = (mesh_result or {}).get("deliveries") or []
+    results = [item.get("result") for item in deliveries
+               if isinstance(item, dict) and item.get("surface") == SUGGESTED_SURFACE]
+    return bool(results) and all(result in _ASK_SEND_FAILED for result in results)
+
+
+def _ask_question_card(rows, keys):
+    counts = [number for number, row in enumerate(rows) if _ASK_COUNT.match(row)]
+    if len(counts) != 1:
+        return None
+    title, choices, boxes = [], [], set()  # choices = [키, 고른 표시, 이름]. 하나만 고르면 ( ), 여러 개면 [ ]
+    for row in rows[:counts[0]]:
+        found = _ASK_CHOICE.fullmatch(row)
+        if found:
+            choices.append([found.group(1), found.group(3), found.group(4)])
+            boxes.add(found.group(2))
+        elif not row.strip():
+            continue
+        elif choices and row.startswith(" " * 8):  # 긴 이름의 다음 줄
+            choices[-1][2] += " " + row.strip()
+        elif choices:
+            return None
+        else:
+            title.append(row.strip())
+    last = choices[-1] if choices and choices[-1][0] == _ASK_FREEFORM else None
+    options = choices[:-1] if last else choices
+    marks = {mark for _, mark, _ in choices}
+    if not title or not options or len(boxes) != 1 or not marks <= set(" ○●xX✔"):
+        return None
+    if [key for key, _, _ in options] != [str(number) for number in range(1, len(options) + 1)]:
+        return None  # 숫자 키로 고를 수 없는 보기가 있다
+    typed = last[2] if last else ""
+    typing = typed.startswith("❯")
+    count = _ASK_COUNT.match(rows[counts[0]])
+    return {
+        "kind": "question",
+        "title": " ".join(title),
+        "labels": tuple(label for _, _, label in options),
+        "multi": boxes == {"["},
+        "number": int(count.group(1) or 1),
+        "count": int(count.group(2) or 1),
+        "freeform": last is not None,
+        "typing": typing,
+        "typed": "" if typed == _ASK_FREEFORM_HINT else typed.lstrip("❯").strip(),
+        "focused": keys.startswith("Enter:submit") if typing else keys.startswith("Tab:next answer"),
+    }
+
+
+def _ask_permit_card(rows, keys):
+    title, command, allow, reject = [], [], [], []
+    for row in rows:
+        choice, part = _ASK_PERMIT.fullmatch(row), _ASK_COMMAND.fullmatch(row)
+        if choice:
+            label = choice.group(3)
+            if label in _ASK_ALLOW_ONCE:
+                allow.append(choice.group(1))
+            elif label.startswith(_ASK_REJECT):
+                reject.append(choice.group(1))
+        elif allow or reject:
+            continue
+        elif part:
+            command.append(part.group(1))
+        elif row.startswith("  ›  "):
+            title = [row[5:].strip()]
+        elif title and not command and row.startswith(" " * 5):
+            title.append(row.strip())
+    if len(allow) != 1 or len(reject) != 1 or not (allow[0] + reject[0]).isdigit():
+        return None
+    what, subject = "command", "\n".join(command)
+    if not command:
+        found = [(name, match.group(1)) for name, match in
+                 ((name, pattern.fullmatch("".join(title))) for name, pattern in _ASK_SUBJECTS) if match]
+        what, subject = found[0] if found else ("", "")
+    return {
+        "kind": "permit",
+        "what": what,
+        "subject": subject,
+        "title": " ".join(title),
+        "allow": allow[0],
+        "reject": reject[0],
+        "clipped": any(row.strip() == _ASK_CUT for row in rows),
+        "focused": re.match(r"\d+/\d+:select\b", keys) is not None,
+    }
+
+
+def _ask_cut_permit_card(rows, keys):
+    """제목 줄이 안 보이는 허가 카드. 보기 줄과 안내 줄이 모두 허가 카드의 것일 때만 읽는다 (T-261225-089).
+
+    80x24 창에 긴 명령이 뜨면 제목 줄이 화면에 없다(2.0.25 실물 화면). 위쪽이 얼마나 가려졌는지 알 수
+    없으므로 언제나 잘린 명령으로 다룬다. 그래서 단추는 「거절」 하나다.
+    """
+    hint = _ASK_PERMIT_KEYS.match(keys)
+    if not hint or any(_ASK_COUNT.match(row) for row in rows):  # permit hint
+        return None
+    choices = [_ASK_PERMIT.fullmatch(row) for row in rows]
+    first = next((number for number, choice in enumerate(choices) if choice), len(rows))
+    if any(row.strip() and not choice for row, choice in zip(rows[first:], choices[first:])):
+        return None  # 보기 사이에 모르는 줄이 있다
+    numbers = [choice.group(1) for choice in choices if choice and choice.group(1).isdigit()]
+    if hint.group(2) and hint.group(2) != max(numbers, default=""):  # permit range
+        return None
+    card = _ask_permit_card(rows, keys)
+    if card is not None:
+        card["clipped"] = True  # no title row
+    return card
+
+
+def _ask_print(card):
+    """같은 카드인지 가리는 값. 초점이나 쓰는 중인 글처럼 답과 상관없이 바뀌는 것은 뺀다."""
+    if card["kind"] == "question":
+        return ("question", card["title"], card["labels"], card["multi"], card["number"], card["count"])
+    return ("permit", card["what"], card["subject"], card["title"], card["allow"], card["reject"], card["clipped"])
+
+
+def _ask_plain(text):
+    """텔레그램에서 그대로 보이는 글인가. 안 보이는 글자나 낯선 빈칸이 있거나 너무 길면 컴퓨터에서 보고 정한다."""
+    if not text or len(text) > _ASK_SUBJECT_MAX:
+        return False
+    return not any(ch not in "\n " and unicodedata.category(ch)[0] in "CZ" for ch in text)
+
+
+def _ask_message(card, token):
+    """(본문, 단추 줄들, 단추 값 → 넣을 키, 단추 값 → 이름)."""
+    rows, keys, names, notes = [], {}, {}, []
+
+    def button(text, value, key):
+        keys[value], names[value] = key, text
+        return {"text": text[:60], "callback_data": f"{QUESTION_CALLBACK_PREFIX}{token}:{value}"}
+
+    if card["kind"] == "question":
+        head = card["title"] + (" (%d/%d)" % (card["number"], card["count"]) if card["count"] > 1 else "")
+        listed = ["%d. %s" % (number, label) for number, label in enumerate(card["labels"], 1)]
+        body = "\n".join([head, ""] + listed)
+        if _ASK_MONEY.search(" ".join((card["title"],) + card["labels"])):  # may cost money
+            notes.append(_ask_tr("money"))
+        elif card["multi"]:
+            notes.append(_ask_tr("multi"))
+        else:
+            # 하나만 고르는 질문에서는 숫자 키가 바로 고르고 넘긴다.
+            rows = [[button(text, str(number), str(number))] for number, text in enumerate(listed, 1)]
+            if card["freeform"]:
+                notes.append(_ask_tr("freeform"))
+    else:
+        what = card["what"]
+        shown = card["subject"] or card["title"]
+        if len(shown) > _ASK_SUBJECT_MAX:
+            shown = shown[:_ASK_SUBJECT_MAX] + "…"  # 카드 한 장에 담는다. 이때는 아래에서 허락 단추도 빠진다
+        body = (_ask_tr("permit") + "\n\n" + (_ask_tr(what) + ":\n" if what else "") + shown).rstrip()
+        whole = what in ("command", "delete", "fetch") and not card["clipped"] and _ask_plain(card["subject"])
+        row = [button(_ask_tr("allow"), "a", card["allow"])] if whole else []
+        if not whole:
+            notes.append(_ask_tr("deny_only"))  # 무엇을 하는지 다 모르고 허락하게 하지 않는다
+        rows = [row + [button(_ask_tr("deny"), "d", card["reject"])]]
+    if notes:
+        body += "\n\n" + "\n".join(notes)
+    return body, rows, keys, names
+
+
+def _ask_retire(card):
+    """지나간 카드의 단추를 거둔다."""
+    with _ASK_LOCK:
+        live = bool(card.get("message_id") and card.get("keys") and not card.get("cleared"))
+        card["closed"] = card["cleared"] = True
+    if live:
+        _clear_stop_keyboard(card["message_id"])
+
+
+def question_buttons_tick():
+    """화면을 한 번 본다. 새 카드면 텔레그램에 한 장 보내고, 카드가 사라졌으면 단추를 거둔다. 보냈으면 True."""
+    global _ASK_CARD, _ASK_SEEN, _ASK_MISSES
+    if not QUESTION_BUTTONS or CHAT_LANE != "tui":  # ask tick
+        return False
+    proc = _tmux("capture-pane", "-p", "-t", TMUX_PANE)
+    if getattr(proc, "returncode", 1):
+        return False
+    card = read_ask_card(proc.stdout or "")
+    mark = _ask_print(card) if card else None
+    retire = new = None
+    with _ASK_LOCK:
+        current = _ASK_CARD
+        if mark is None:
+            _ASK_SEEN = None
+            if current is not None:
+                _ASK_MISSES += 1
+                if _ASK_MISSES >= _ASK_MISS_TICKS:
+                    retire, _ASK_CARD = current, None
+        else:
+            _ASK_MISSES = 0
+            # 두 번 이어서 같은 모양일 때만 보낸다. 그리다 만 화면을 카드로 읽지 않는다.
+            stable, _ASK_SEEN = _ASK_SEEN == mark, mark
+            resends = 0
+            if current is not None and current["print"] == mark:
+                # 같은 질문을 두 번 보내지 않는다. 닫힌 카드의 질문이 그대로면 잠시 뒤 새 카드로 다시 묻는다.
+                clock = time.monotonic()
+                again = current["retry_after"] is not None and clock >= current["retry_after"]
+                # 못 간 것이 확실한 카드만, 사이를 두고 몇 번까지 다시 보낸다.
+                resend = (current["resend_at"] is not None and clock >= current["resend_at"]
+                          and current["resends"] < _ASK_RESEND_MAX)
+                send = stable and current["closed"] and (again or resend)
+                resends = current["resends"] + 1 if send and not again else 0
+            else:
+                send = stable
+            if send:
+                retire = current
+                token = uuid.uuid4().hex[:16]
+                body, rows, keys, names = _ask_message(card, token)
+                _ASK_CARD = new = {
+                    "token": token, "print": mark, "keys": keys, "names": names, "message_id": None,
+                    "session_id": tui_session_id() or "", "closed": True, "cleared": False, "retry_after": None,
+                    "sending": True, "resend_at": None, "resends": resends,
+                }
+    if retire is not None:
+        _ask_retire(retire)
+    if new is None:
+        return False
+    markup = json.dumps({"inline_keyboard": rows}, ensure_ascii=False) if rows else None
+    result = None
+    try:
+        result = deliver_mesh_event("copy_content", body, reply_markup=markup)
+    finally:
+        mid = _first_sent_message_id(result)
+        with _ASK_LOCK:
+            # 못 보냈으면 닫힌 채로 둔다. 갔는지 모르면 같은 카드가 떠 있는 동안 다시 보내지 않는다.
+            new["sending"] = False
+            new["message_id"] = mid
+            new["closed"] = not (mid and rows)
+            if not mid and _ask_send_failed(result):
+                new["resend_at"] = time.monotonic() + _ASK_RESEND_SEC
+    return True
+
+
+def question_buttons_ticker(stop_event=None):
+    stop_event = stop_event or threading.Event()
+    failures = 0
+    while not stop_event.wait(QUESTION_BUTTONS_INTERVAL):
+        try:
+            question_buttons_tick()
+        except Exception as exc:  # noqa: BLE001 — 한 번의 예외로 스레드가 죽으면 그 뒤 질문이 전부 안 간다
+            failures += 1
+            if failures <= 3:
+                print(f"{TUI_LOG_KEY} 질문 단추 틱 실패({failures}): {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+def _ask_sender_allowed(callback):
+    sender = callback.get("from") if isinstance(callback.get("from"), dict) else {}
+    return not sender or str(sender.get("id")) == str(CHAT_ID)  # ask
+
+
+def press_question_button(data, message_id):
+    """누른 단추의 답을 그록 창에 넣는다. 반환 = (status, 안내문).
+
+    확인과 키 넣기를 같은 잠금 안에서 잇는다. 화면의 카드가 텔레그램에 보낸 그 카드일 때만 넣는다.
+    넣은 카드는 결과와 상관없이 닫는다 — 나중 누름이 다음 질문의 답이 되지 않게.
+    창이 스크롤돼 있거나 카드를 아직 보내는 중이면 넣지 않고 단추를 살려 둔다.
+    """
+    token, _, value = str(data or "")[len(QUESTION_CALLBACK_PREFIX):].partition(":")
+    name = ""
+    with _ASK_LOCK:
+        card = _ASK_CARD
+        held = bool(card and card["token"] == token)
+        mine = held and str(card["message_id"]) == str(message_id)
+        if held and card["sending"]:
+            status = "pending"  # 메시지 번호를 아직 모른다. 단추를 지우지 않는다
+        elif not QUESTION_BUTTONS or not mine or card["closed"] or value not in card["keys"]:
+            status = "stale"
+        elif (tui_session_id() or "") != card["session_id"]:
+            status = "stale"
+        else:
+            try:
+                proc = _tmux("capture-pane", "-p", "-t", TMUX_PANE)
+            except Exception as exc:  # noqa: BLE001
+                print(f"{TUI_LOG_KEY} 질문 단추 화면 읽기 실패: {exc}", file=sys.stderr)
+                proc = None
+            now = None if getattr(proc, "returncode", 1) else read_ask_card(proc.stdout or "")
+            if getattr(proc, "returncode", 1):
+                status = "unreadable"
+            elif now is None or _ask_print(now) != card["print"]:
+                status = "stale"
+            elif not now["focused"]:
+                status = "unfocused"
+            elif now["kind"] == "question" and (now["typing"] or now["typed"]):
+                status = "in_use"
+            else:
+                mode = _ask_window_mode()  # 키를 넣기 바로 전에 본다
+                if mode is None:  # ask mode unread
+                    status = "unreadable"
+                elif mode != "0":  # ask scrolled
+                    status = "scrolled"
+                else:
+                    card["closed"] = True
+                    card["retry_after"] = time.monotonic() + QUESTION_BUTTONS_SETTLE_SEC
+                    name = card["names"][value]
+                    try:
+                        sent = _tmux("send-keys", "-t", TMUX_PANE, card["keys"][value])
+                        status = "sent" if getattr(sent, "returncode", 1) == 0 else "uncertain"
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"{TUI_LOG_KEY} 질문 단추 키 실패: {exc}", file=sys.stderr)
+                        status = "uncertain"
+        if status == "stale" and held and card["retry_after"] is None:
+            # 키를 넣지 않고 닫는다. 같은 질문이 계속 떠 있으면 틱이 잠시 뒤 새 카드로 한 번 다시 묻는다.
+            card["closed"] = True
+            card["retry_after"] = time.monotonic() + QUESTION_BUTTONS_SETTLE_SEC
+        retire = card if held and status in ("stale", "sent", "uncertain") else None
+    if retire is not None:
+        _ask_retire(retire)
+    if status == "stale" and not mine:
+        _clear_stop_keyboard(message_id)  # 옛 카드나 번호를 모르는 카드에 단추가 남아 있었다
+    if status == "sent":
+        return status, _ask_tr("sent", label=name[:80])
+    return status, _ask_tr(status)
 
 
 def handle_telegram_callback(callback):
@@ -4345,6 +5610,15 @@ def handle_telegram_callback(callback):
         return
     if data.startswith(MODEL_CALLBACK_PREFIX):
         answer(tr('이 모델 선택 카드는 만료됐습니다. /model로 다시 선택하세요.'))
+        return
+    if data.startswith(QUESTION_CALLBACK_PREFIX):
+        # 누를 때마다 지금 화면과 맞춰 보므로 /clear 뒤의 옛 카드는 여기서 「지나간 질문」이 된다.
+        if not _ask_sender_allowed(cb):
+            answer(tr("This button is not for this chat."))
+            return
+        status, text = press_question_button(data, message.get("message_id"))
+        print(f"{TUI_LOG_KEY} 질문 단추 {status}", file=sys.stderr)
+        answer(text)
         return
     if is_awaiting_human():
         answer(tr('클리어 뒤라 이전 버튼은 안 먹어'))
@@ -5007,7 +6281,13 @@ def _offer_local_stop_button(state, sid, anchor):
         return False
     if watch is None:
         try:
-            watch = _GrokTurnWatch.open_turn(_tui_events_path(tui_history_path()), sid)
+            history = tui_history_path()
+            if _is_session_store(history):
+                # 새 그록은 열린 턴을 적어 두지 않는다. 화면에 도는 표시가 보이면 그 턴이다 (T-261225-088).
+                watch = _GrokScreenTurnWatch(sid, open_turn=True).poll()
+                watch = watch if watch.turn else None
+            else:
+                watch = _GrokTurnWatch.open_turn(_tui_events_path(history), sid)
         except Exception as exc:  # noqa: BLE001 — 감시가 깨져도 진행 카드·최종답은 종전대로 간다
             print(f"{TUI_LOG_KEY} 터미널 턴 묶기 실패 — 버튼 없이 계속: {exc}", file=sys.stderr)
             return False
@@ -5022,10 +6302,14 @@ def _offer_local_stop_button(state, sid, anchor):
         return False
     ended = watch.ended
     if ended:
+        if ended["outcome"] == SCREEN_REST and time.time() - ended["at"] < TUI_TURN_END_GRACE:
+            return False  # 기록이 화면보다 늦을 수 있다. 답이 오면 위에서 카드를 닫는다
         retire_stop_button(anchor)
         state["watch"] = False
         if ended["outcome"] == "cancelled" and ended["trigger"] in USER_CANCEL_TRIGGERS:
             anchor.close(False, interrupted=ended["trigger"])
+        elif ended["outcome"] == SCREEN_REST:
+            anchor.close(False, interrupted=SCREEN_REST)  # 답 없이 쉬는 화면으로 돌아왔다
         return False
     return offer_stop_button(anchor, watch)
 
@@ -5103,6 +6387,7 @@ def mirror_local_tui_turns():
         _close_local_progress()
         return 0
     rows = _read_history_rows(tui_history_path())
+    _tui_rebase_if_history_switched(sid, rows)
     _prepare_local_public_progress(sid, rows)
     finals = _tui_final_answer_indices(rows)
     cur = _tui_cursor_load()
@@ -5140,6 +6425,48 @@ def mirror_local_tui_turns():
         if not _flush_local_public_progress(sid, rows, idx, question):
             return sent
     _observe_local_progress(sid, rows)
+    return sent
+
+
+def _mirror_finals_before_request(request_text):
+    """이 글보다 먼저 끝난, 창에서 시작한 턴의 답을 먼저 올린다 (T-261225-088). 올린 수를 준다.
+
+    답을 배달하면 커서가 그때까지의 최종답을 모두 보낸 것으로 센다. 텔레그램 글이 기다리는 동안 끝난
+    창 턴의 답은 그때 건너뛰어져 폰에 한 번도 안 왔다. 미러는 잡이 도는 동안 비켜서 있어서 못 올린다.
+    session.sqlite 를 읽는 새 그록에서만 한다. 옛 그록의 길은 그대로다.
+    """
+    path = tui_history_path()
+    sid = (tui_session_id() or "").strip()
+    wanted = (request_text or "").strip()
+    if CHAT_LANE != "tui" or not TUI_MIRROR_LOCAL or not sid or not wanted or not _is_session_store(path):
+        return 0
+    cur = _tui_cursor_load()
+    if cur.get("session_id") != sid:
+        return 0
+    rows = _read_history_rows(path)
+    asked = [idx for idx, row in enumerate(rows) if _tui_user_query_text(row) == wanted]
+    if not asked:
+        return 0
+    finals = _tui_final_answer_indices(rows)
+    try:
+        already = _tui_cursor_clamp(int(cur.get("finals_sent") or 0), len(finals))
+    except (TypeError, ValueError):
+        return 0
+    sent = 0
+    for pos in finals[already:]:
+        if pos >= asked[-1]:
+            break
+        answer = str(rows[pos].get("content") or "").strip()
+        if not answer:
+            continue
+        back, question, background = _tui_answer_origin(rows, pos)
+        if question:
+            _deliver_local_tui_prompt(question, (sid, back, question))
+        if background:
+            answer = _tui_background_answer_text(answer)
+        print(f"{TUI_LOG_KEY} 기다리던 글보다 먼저 끝난 창 턴의 답 배달", file=sys.stderr)
+        mirror_answer(TUI_MIRROR_LOCAL_SOURCE, answer)
+        sent += 1
     return sent
 
 
@@ -5208,13 +6535,22 @@ def process_job(source, text, task_id=None, reply_to=None):
 
     outcome = {"ok": False, "reset": False, "reason": None, "interrupted": None}
     try:
-        with GROK_LOCK:
-            _close_local_progress()
-            global _JOB_SOURCE
-            _JOB_SOURCE = source or "telegram"
-            answer, _cost_usd = _execute_with_session(
-                CHAT_ID, text, on_progress=on_progress
-            )
+        while True:
+            try:
+                with GROK_LOCK:
+                    _close_local_progress()
+                    global _JOB_SOURCE
+                    _JOB_SOURCE = source or "telegram"
+                    answer, _cost_usd = _execute_with_session(
+                        CHAT_ID, text, on_progress=on_progress
+                    )
+                break
+            except GrokCardBlocked:  # hold the text
+                typing_stop.set()
+                on_progress(_ask_tr("waiting"))
+                _hold_until_card_closes()
+                typing_stop, progress.started = start_typing(), time.time()
+                on_progress(_tui_progress_line([], 0))
         outcome["ok"] = True
     except GrokTurnCancelled as exc:
         # 사람·즉시입력이 멈춘 턴이다. 실패 통을 보내지 않고 카드만 「중단」으로 닫는다.
@@ -5240,6 +6576,10 @@ def process_job(source, text, task_id=None, reply_to=None):
         # ★return 이 먼저 도는 갈래(에러 2종·취소)에서도 앵커는 닫힌다 — finally 라서.
         close_anchor(outcome["ok"], reset=outcome["reset"], reason=outcome.get("reason"),
                      interrupted=outcome.get("interrupted"))
+    try:
+        _mirror_finals_before_request(text)
+    except Exception as exc:  # noqa: BLE001 — 이 답은 그래도 보낸다
+        print(f"{TUI_LOG_KEY} 먼저 끝난 창 턴의 답 배달 실패: {exc}", file=sys.stderr)
     thread = {"reply_to": reply_to} if reply_to else {}
     mirror_answer(source, answer, task_id=task_id, **thread)
     _tui_inflight_clear()
@@ -5987,6 +7327,10 @@ def start_workers():
     if not DRY_RUN and bool_env("GRB_QUESTION_PIN", True):
         threading.Thread(
             target=question_pin_ticker, daemon=True, name=f"grok-bridge-{NAME}-question-pins"
+        ).start()
+    if CHAT_LANE == "tui" and not DRY_RUN and QUESTION_BUTTONS:
+        threading.Thread(
+            target=question_buttons_ticker, daemon=True, name=f"grok-bridge-{NAME}-question-buttons"
         ).start()
     if CHAT_LANE == "tui" and not DRY_RUN and bool_env("GRB_TUI_HEALTH_TICK", True):
         threading.Thread(
