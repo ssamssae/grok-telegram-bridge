@@ -2,6 +2,8 @@
 
 [English](README.md) · [한국어](README.ko.md) · [Web guide · 웹 설명서](https://product.kangdaejong.com/grok-telegram-bridge/) · [Web verification](docs/feature-map.md)
 
+> **Security update (0.7.0):** In 0.6.11 and older, a message sent while Grok showed a question or a tool-permission card could answer that card. Update the bridge, then restart it.
+
 > **New: a unified edition.** [Unified Bridge](https://github.com/ssamssae/unified-bridge) connects Telegram, Slack and Discord to several AI tools in one program. This bridge keeps working as it is.
 
 Text your own private Telegram bot, and the message runs as a Grok turn on your
@@ -10,84 +12,40 @@ computer. Grok's finished answer comes back to your phone.
 This bridge is Grok-specific. It is a sibling of the Claude Telegram Bridge and
 the Codex Telegram Bridge, but it keeps its own sessions and credentials.
 
-## New in 0.6.11
+## New in 0.7.0
 
-Link previews are now off in every message the bridge sends. Telegram no longer
-opens a link in an answer on its own. Links still work.
-[Release notes](RELEASE_NOTES-0.6.11.md).
+When Grok asks a question or asks permission to use a tool, the bridge sends it
+to Telegram with buttons. Press one, and that answer goes into the Grok terminal.
+A tool permission offers **Allow once** and **Deny** only. A button whose
+question is no longer on screen enters nothing. A question that talks about money,
+such as Grok's usage-limit card, comes without buttons. Turn it off with
+`GRB_QUESTION_BUTTONS=0`. [Release notes](RELEASE_NOTES-0.7.0.md).
 
-## New in 0.6.10
+**Fixed for the new Grok (2.0):** on a fresh install with no Grok hooks, Grok
+answered in its window but nothing came back to Telegram. The bridge now reads
+the conversation from Grok's own `session.sqlite`, read-only, so no hooks are
+needed and you do not run setup again. It also tells from the screen whether a
+turn is running: after you deny a tool permission the next message goes in
+within seconds instead of about three minutes, the Stop button shows while a
+turn runs, and the answer of a turn you started on the computer reaches your
+phone (with `GRB_TUI_MIRROR_LOCAL=1`, which setup recommends).
 
-The bridge now long-polls Telegram: `getUpdates` asks Telegram to hold the
-request for up to 30 seconds, so an idle bridge polls about every 30 seconds
-instead of every few seconds, and a new message still arrives right away. The
-health file also records the last successful poll (`last_poll_ok_at`) and the
-failed polls in a row (`poll_fail_streak`).
-[Release notes](RELEASE_NOTES-0.6.10.md).
-
-## New in 0.6.9
-
-`python3 bridge_setup.py doctor` checks an install at any time and changes
-nothing: `bridge.env` and the token file, the token with Telegram (`--offline`
-skips that call), the `grok` CLI, the tmux session and the Grok in its pane, the
-background service, linger on Linux, and any Grok running on another terminal.
-Each line reads `[ok]`, `[warn]`, or `[fail]`, and any `[fail]` makes it exit
-with 1. Setup now ends by pointing at it. Setup also keeps a copy of a service
-file that it did not write before it replaces that file: the copy goes next to
-`bridge.env`, and an interactive setup asks first. `--dry-run` lists the files
-already there that setup would write over. See
-[When It Does Not Work](#when-it-does-not-work) and the
-[release notes](RELEASE_NOTES-0.6.9.md).
-
-## New in 0.6.8
-
-`python3 bridge_setup.py setup` sets the bridge up with one command, the way
-the author runs it: the TUI lane with terminal turns mirrored to your phone, a
-background service, the `grok-tg` attach command, and a self-check of both
-directions. See [Like the author](#like-the-author-one-command). A turn that you
-start in the terminal now gets the Stop button on its phone progress card too.
-Text typed into the bridge's own local input reaches Grok again instead of
-stopping with an error, and a restarted tmux session resumes the saved Grok
-conversation again. [Release notes](RELEASE_NOTES-0.6.8.md).
-
-## New in 0.6.7
-
-Open `/model` cards stay pinned in your private chat until you choose, they
-expire, or the bridge restarts (`GRB_QUESTION_PIN=0` turns this off). The
-progress card has a Stop button (`GRB_STOP_BUTTON=0` hides it), a turn you
-cancel closes as interrupted, and the progress card and final answer reply to
-your message. [Release notes](RELEASE_NOTES-0.6.7.md).
+This is the last feature update for this bridge. New features go to
+[Unified Bridge](https://github.com/ssamssae/unified-bridge).
 
 ## New in 0.6.5
 
 `/model` now guides you through model, context window, and reasoning effort.
 Choices come from your CLI catalog. The bridge applies all settings once after
 the final choice and checks all three values. [Release notes](RELEASE_NOTES-0.6.5.md).
-
+Since 0.7.0, a model that offers Standard and Fast speed is always set to Standard,
+because Fast uses more of your usage. Choose Fast on the computer.
 
 ## New in 0.6.3
 
 Late background results are labeled separately. They no longer replay an
 unrelated question or finish that question's reply wait. See the
 [0.6.3 release notes](RELEASE_NOTES-0.6.3.md).
-
-## Input now
-
-If you send a message while Grok is still writing, the bridge queues it and
-shows an **Input now** button. Press the button to send the queued message into
-the current turn. The button sends Enter only when the input box is empty and
-a queue hint is on screen. It does not send Ctrl+C or Escape. Set
-`GRB_SEND_NOW_BUTTON=0` to keep the sentence and hide the button. The check
-path is in [Web verification](docs/feature-map.md).
-
-## New in 0.6.2
-
-When several Grok sessions share a working directory, Telegram replies now stay
-with the session connected to the bridge. Another session's answer no longer
-finishes your request or stops its typing indicator. Reply recovery also checks
-the whole question before returning an answer.
-
-See the [0.6.2 release notes](RELEASE_NOTES-0.6.2.md) for upgrade details.
 
 ## New in 0.6.0
 
@@ -170,9 +128,6 @@ was sitting on the clipboard is no longer pasted into Grok just because you
 sent a text message.
 
 ## What You Need
-
-Billing classification for Grok CLI use is unverified. This bridge does not
-guarantee that CLI usage is covered by a subscription. Check your account's terms.
 
 - A computer where the `grok` CLI is installed and logged in. Linux, macOS, or
   WSL on Windows.

@@ -1,7 +1,9 @@
 """Exercise the exported Telegram boundary without credentials or network calls."""
 import json
+import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 from test_public_export import load_bridge
 
@@ -63,6 +65,30 @@ class ModelControlsTest(unittest.TestCase):
             apply.assert_called_once_with('grok-4.7',context_window=500000,effort='high',expected_session='session')
             self.assertTrue(b.is_awaiting_human())
             self.assertTrue(b.JOBS.empty())
+
+    def test_newer_of_the_two_catalog_places_is_read(self):
+        b = self.bridge
+        home = Path(self.tmp.name) / 'grok'
+        old, new = home / 'models_cache.json', home / 'agent-host' / 'models_cache.json'
+        new.parent.mkdir(parents=True)
+        old.write_text(json.dumps({'models': {'grok-4.7': {'info': {
+            'context_windows': [128000, 200000], 'supports_reasoning_effort': False}}}}), encoding='utf-8')
+        # Grok 2.0 keeps the list under agent-host, keyed by number, with the name inside.
+        new.write_text(json.dumps({'models': {'0001': {
+            'name': 'grok-4.7', 'contextTokenLimit': 256000, 'contextTokenLimitForMaxMode': 500000,
+            'parameterDefinitions': [{'id': 'reasoning_effort', 'parameterType': {'enumParameter': {
+                'values': [{'value': 'low'}, {'value': 'high'}]}}}]}}}), encoding='utf-8')
+        with mock.patch.object(b, 'GROK_HOME_EFFECTIVE', str(home)):
+            for path, stamp in ((old, 1000), (new, 2000)):
+                os.utime(path, (stamp, stamp))
+            self.assertEqual(b.available_model_settings('grok-4.7'),
+                             {'windows': [256000, 500000], 'efforts': ['low', 'high']})
+            os.utime(old, (3000, 3000))
+            self.assertEqual(b.available_model_settings('grok-4.7'), {'windows': [128000, 200000], 'efforts': []})
+            old.unlink()
+            new.unlink()
+            with self.assertRaises(b.GrokExecError):
+                b.available_model_settings('grok-4.7')
 
     def test_unknown_model_cannot_reach_terminal(self):
         b = self.bridge
